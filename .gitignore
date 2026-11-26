@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[c]
+*.pyc
+*.pyo
+.env
+.venv/
+venv/
+.env.local
+
+# SQLite / data
+*.db
+*.db-wal
+*.db-shm
+data/database/*.db
+data/database/*.db-wal
+data/database/*.db-shm
+
+# Logs
+logs/*.log
+
+# Node / frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/.env.local
+*.log
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Thumbs
+
+# OS
+Thumbs.db
+desktop.ini
