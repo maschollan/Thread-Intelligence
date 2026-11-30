@@ -198,12 +198,12 @@ cd backend
 pytest
 ```
 
-Contoh uji Phase 2 sudah tersedia di `backend/tests/test_phase2_import.py` yang mencakup:
-- Import CSV & JSON dengan deduplikasi
-- Deteksi duplikat lintas format dan dalam satu batch
-- Validasi konten kosong
-- Pratinjau CSV
-- Endpoint /posts dan /health
+Contoh uji sudah tersedia:
+- `backend/tests/test_phase2_import.py` — 7 test (import, dedup, API)
+- `backend/tests/test_phase3_oauth.py` — 11 test (OAuth, Threads client, API)
+- `backend/tests/test_phase4_keywords.py` — 18 test (NLP, keyword discovery)
+
+Semua 36 test lulus.
 
 Frontend (Vitest):
 ```bat
@@ -211,12 +211,88 @@ cd frontend
 npm test
 ```
 
+## NLP & Keyword Discovery (Phase 4)
+
+### NLP Services
+
+| Service | File | Keterangan |
+|---|---|---|
+| Text Cleaner | `app/services/processing/text_cleaner.py` | Lowercase, hapus URL, normalisasi whitespace, hapus tanda baca, hapus stopwords |
+| Stopwords | `app/services/processing/stopwords.py` | 447+ stopwords Bahasa Indonesia |
+| Stemmer | `app/services/processing/stemmer.py` | Wrapper Sastrawi untuk stemming Indonesia |
+
+### Keyword Discovery Endpoints
+
+| Endpoint | Method | Keterangan |
+|---|---|---|
+| `/api/v1/keywords/discover` | POST | Temukan kata kunci dari semua postingan dan balasan (TF-IDF + YAKE + TF) |
+| `/api/v1/keywords` | GET | Daftar kata kunci dari database |
+| `/api/v1/keywords/{keyword_id}/posts` | GET | Postingan yang terkait dengan kata kunci |
+| `/api/v1/keywords/{keyword_id}/search` | POST | Buat search job untuk kata kunci (Phase 5 placeholder) |
+
+### Metode Ekstraksi Kata Kunci
+
+- **TF-IDF**: Menggunakan `TfidfVectorizer` dari scikit-learn dengan ngram_range=(1,3) untuk mendukung kata kunci multi-kata
+- **YAKE**: Yet Another Keyword Extractor dengan parameter bahasa Indonesia
+- **Term Frequency**: Frekuensi kata dasar sebagai baseline
+- **Combined Scoring**: Bobot gabungan (TF-IDF 50%, YAKE 30%, TF 20%) untuk relevance score akhir
+
+### Contoh curl
+
+```bash
+# Discover keywords
+curl -X POST http://127.0.0.1:8000/api/v1/keywords/discover \
+  -H "Content-Type: application/json" \
+  -d '{"top_n": 20, "batch_type": "discovery"}'
+
+# List keywords
+curl http://127.0.0.1:8000/api/v1/keywords?limit=10
+
+# Get posts for a keyword
+curl http://127.0.0.1:8000/api/v1/keywords/1/posts
+
+
+## Authentication & Threads API (Phase 3)
+
+### OAuth Endpoints
+
+| Endpoint | Method | Keterangan |
+|---|---|---|
+| `/api/v1/auth/threads/connect` | GET | Mulai alur OAuth Meta, dapatkan authorization URL |
+| `/api/v1/auth/threads/callback` | GET | Callback OAuth, tukarkan code dengan access token |
+| `/api/v1/auth/threads/status` | GET | Status token + permission (token tidak diekspos) |
+| `/api/v1/auth/threads/disconnect` | POST | Cabut / nonaktifkan token |
+
+### Konfigurasi OAuth
+
+Salin `backend/.env.example` menjadi `backend/.env` dan isi:
+```ini
+THREADS_APP_ID=your_app_id
+THREADS_APP_SECRET=your_app_secret
+THREADS_REDIRECT_URI=http://localhost:8000/api/v1/auth/threads/callback
+```
+
+Dapatkan `THREADS_APP_ID` dan `THREADS_APP_SECRET` dari [Meta Developer Portal](https://developers.facebook.com/).
+
+### Keamanan
+- Access token disimpan **terenkripsi** di database (Fernet symmetric encryption)
+- Token **tidak pernah** dikembalikan melalui API response ke frontend
+- Token dicek kesiapannya dan kedaluwarsa sebelum setiap request API
+
+
 ## Fase Selanjutnya (menurut PLAN.md)
 
-- **Phase 2:** Database models, import CSV/JSON, deduplikasi, post explorer.
-- **Phase 3:** Threads API OAuth, klien API, koleksi postingan.
-- **Phase 4:** NLP Indonesia (Sastrawi), penemuan kata kunci (TF-IDF + YAKE).
-- **Phase 5-11:** Keyword expansion, analisis hubungan, tren, ringkasan, integrasi dashboard, automasi, testing.
+- ✅ **Phase 1:** Project foundation (FastAPI, Vue 3, SQLite, Alembic, health check, dashboard layout)
+- ✅ **Phase 2:** Database models (17 tabel), import CSV/JSON, deduplikasi, post explorer
+- ✅ **Phase 3:** Threads API OAuth, klien API, koleksi postingan, rate limiting
+- ✅ **Phase 4:** NLP Indonesia (Sastrawi), penemuan kata kunci (TF-IDF + YAKE), top 20 ranking
+- ⏳ **Phase 5:** Keyword search expansion
+- ⏳ **Phase 6:** Analisis hubungan (NetworkX, Jaccard, ECharts graph)
+- ⏳ **Phase 7:** Tren nasional dan regional
+- ⏳ **Phase 8:** Ringkasan berbasis aturan
+- ⏳ **Phase 9:** Integrasi dashboard (halaman lain, chart, filter)
+- ⏳ **Phase 10:** Automasi (APScheduler)
+- ⏳ **Phase 11:** Testing dan stabilitas
 
 ## Catatan Keamanan
 

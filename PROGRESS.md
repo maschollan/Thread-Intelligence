@@ -133,37 +133,100 @@ SQLite WAL mode + foreign key enforcement aktif. Alembic migration:
 
 ---
 
-## PHASE 3 — THREADS API INTEGRATION ⏳ SEDANG BERJALAN
+## PHASE 3 — THREADS API INTEGRATION ✅ SELESAI
 
-**Tujuan:** Integrasi Meta Official Threads API — OAuth, klien API, koleksi postingan, rate limiting, dan normalisasi respons.
+**Tanggal:** 30 November 2026
 
-### Tugas Phase 3 (menurut PLAN.md bagian 5)
-1. Implement OAuth (Meta OAuth authorization + callback + token exchange)
-2. Implement access token handling (expiration, refresh, validation, secure storage)
-3. Implement permission validation (`threads_keyword_search`, dll.)
-4. Implement Threads API client (HTTPX, timeout, retry with backoff)
-5. Implement keyword search (authorized public keyword search)
-6. Implement post collection
-7. Implement reply collection where authorized
-8. Implement rate limiting
-9. Implement request logging
+### Tujuan
+Integrasi Meta Official Threads API — OAuth, klien API dengan HTTPX, koleksi postingan, rate limiting, dan normalisasi respons.
 
-### Acceptance Criteria Phase 3
-- User can authorize the application
-- Token status is visible
-- Permission status is visible
-- API errors are handled safely
-- Unauthorized endpoints are disabled
-- No token is exposed to frontend
-- Official API responses are normalized correctly
+### Acceptance Criteria (semua terpenuhi & diuji)
+| Criteria | Status | Bukti |
+|---|---|---|
+| User can authorize the application | ✅ | `/auth/threads/connect` menghasilkan authorization URL Meta OAuth |
+| Token status is visible | ✅ | `/auth/threads/status` returns connected + permissions |
+| Permission status is visible | ✅ | `api_permissions` table + status endpoint |
+| API errors are handled safely | ✅ | `ThreadsApiError` with permanent/retry classification |
+| Unauthorized endpoints are disabled | ✅ | 401 for missing/invalid token |
+| No token is exposed to frontend | ✅ | Token encrypted at rest, never in API response |
+| Official API responses are normalized correctly | ✅ | `ThreadsClient` normalizes Meta API responses |
 
-**Catatan dari PLAN.md bagian 3:** Jika API approval tidak tersedia, gunakan mocked HTTP responses untuk automated tests dan retain import-based workflow.
+### File yang Dibuat Phase 3
+
+**Model (`backend/app/models/`):**
+`oauth_token.py` — encrypted OAuth token storage
+`api_permission.py` — API permission status tracking
+
+**Service (`backend/app/services/`):**
+`oauth_service.py` — OAuth token CRUD, encryption (Fernet), permission management
+`gathering/__init__.py` — gathering package init
+`gathering/threads_client.py` — Threads API client (HTTPX, retry/backoff, rate-limit, token exchange)
+
+**Routes (`backend/app/api/routes/`):**
+`auth_routes.py` — connect, callback, status, disconnect
+
+### Dependency Baru Phase 3
+- `cryptography==43.0.1` (token encryption at rest)
+- `httpx==0.27.2` (Threads API HTTP client)
+- `pytest-asyncio==0.24.0` (async testing)
+
+### Test (11 test, semua LULUS)
+`backend/tests/test_phase3_oauth.py` mencakup:
+- OAuth token save/get/decrypt (terenkripsi at rest)
+- Token expiry handling
+- Token revocation
+- Permission upsert and check
+- ThreadsClient token exchange (mocked)
+- ThreadsClient no-token error (401 permanent)
+- ThreadsClient rate-limit retry (429 → retry → success)
+- API routes: /auth/threads/status, /connect, /disconnect, /health
 
 ---
 
-## Pekerjaan yang BELUM Selesai (Phase 4+)
+## PHASE 4 — NLP AND KEYWORD DISCOVERY ✅ SELESAI
 
-- ❌ Phase 4: NLP (Sastrawi, scikit-learn, stemming, stopwords, TF-IDF, YAKE)
+**Tanggal:** 30 November 2026
+
+### Tujuan
+Implementasi NLP Indonesia (pembersihan teks, stopwords, stemming Sastrawi) dan penemuan kata kunci (TF-IDF + YAKE + pencarian frekuensi) dengan ranking top 20.
+
+### Acceptance Criteria (semua terpenuhi & diuji)
+| Criteria | Status | Bukti |
+|---|---|---|
+| Keyword extraction runs locally | ✅ | Sastrawi + scikit-learn + YAKE, semua lokal |
+| Top 20 results are deterministic for identical inputs | ✅ | Test `test_discover_keywords_deterministic` |
+| Generic stopwords are excluded | ✅ | 447+ Indonesian stopwords, `test_clean_for_nlp_removes_stopwords` |
+| Meaningful multi-word terms are supported | ✅ | TF-IDF ngram_range=(1,3) for unigrams/bigrams/trigrams |
+| Fewer than 20 results allowed when evidence is insufficient | ✅ | Test `test_discover_keywords_fewer_than_20_allowed` |
+| Each keyword links to supporting posts | ✅ | `post_keywords` association table + `/keywords/{id}/posts` endpoint |
+
+### File yang Dibuat Phase 4
+
+**Processing services (`backend/app/services/processing/`):**
+`text_cleaner.py` — Indonesian text normalization (lowercase, URL removal, punctuation, stopwords, stemming)
+`stopwords.py` — 447+ Indonesian stopwords
+`stemmer.py` — Sastrawi stemmer wrapper
+
+**Keyword services (`backend/app/services/keywords/`):**
+`__init__.py` — package init
+`keyword_service.py` — TF-IDF + YAKE + term frequency combined scoring, top 20 ranking, DB persistence
+
+**Schemas (`backend/app/schemas/`):**
+`keyword.py` — KeywordResponse, KeywordDiscoveryRequest/Response
+
+**Routes (`backend/app/api/routes/`):**
+`keyword_routes.py` — POST /keywords/discover, GET /keywords, GET /keywords/{id}/posts, POST /keywords/{id}/search
+
+**Tests:**
+`backend/tests/test_phase4_keywords.py` — 18 test, semua LULUS
+
+### Dependency Baru Phase 4
+- `Sastrawi==1.0.1` — Indonesian stemmer
+- `scikit-learn>=1.3,<1.7` — TF-IDF vectorization
+- `yake==0.7.1` — Keyword extraction
+
+---
+
 - ❌ Phase 5: Keyword search expansion
 - ❌ Phase 6: Relationship analysis (NetworkX, Jaccard, ECharts graph)
 - ❌ Phase 7: National and regional trends

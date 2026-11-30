@@ -31,6 +31,11 @@ class Settings(BaseSettings):
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
 
+    # Threads OAuth configuration
+    THREADS_APP_ID: str = ""
+    THREADS_APP_SECRET: str = ""
+    THREADS_REDIRECT_URI: str = "http://localhost:8000/api/v1/auth/threads/callback"
+
     class Config:
         env_file = ".env"
         env_file_encoding = "utf-8"
