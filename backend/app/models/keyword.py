@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from typing import Optional
-from sqlalchemy import String, DateTime, func, Index
+from sqlalchemy import String, DateTime, func, Index, Integer
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database.base import Base
@@ -15,6 +15,10 @@ class Keyword(Base):
     keyword: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
     normalized_keyword: Mapped[str] = mapped_column(
         String(255), unique=True, nullable=False
+    )
+    frequency: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, default=0)
+    historical_frequency: Mapped[Optional[int]] = mapped_column(
+        Integer, nullable=True, default=0
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False

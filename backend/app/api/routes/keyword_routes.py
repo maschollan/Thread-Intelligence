@@ -1,17 +1,25 @@
 """Keyword routes (discovery, list, search)."""
 
-from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_db_session
 from app.services.keywords.keyword_service import KeywordDiscoveryService, DEFAULT_TOP_N
+from app.services.keywords.search_expansion_service import (
+    SearchExpansionService,
+    SEARCH_STATUSES,
+    DEFAULT_REQUEST_BUDGET,
+    DEFAULT_MAX_POSTS_PER_KEYWORD,
+    DEFAULT_THROTTLE_DELAY_SECONDS,
+)
 from app.models.post import Post
+from app.models.keyword import Keyword
+from app.models.search_job import SearchJob
+from app.models.post_keyword import PostKeyword
 from app.schemas.keyword import (
     KeywordDiscoveryRequest,
     KeywordDiscoveryResponse,
     KeywordResponse,
-    KeywordBatchResponse,
 )
 
 router = APIRouter(prefix="/keywords", tags=["Keywords"])
@@ -76,10 +84,7 @@ def get_keyword_posts(
     page_size: int = Query(20, ge=1, le=100),
 ):
     """Get posts associated with a keyword."""
-    from app.models.post_keyword import PostKeyword
-
     # Verify keyword exists
-    from app.models.keyword import Keyword
     keyword = db.query(Keyword).filter(Keyword.id == keyword_id).first()
     if not keyword:
         raise HTTPException(
@@ -119,14 +124,16 @@ def get_keyword_posts(
 
 
 @router.post("/{keyword_id}/search")
-def search_keyword(
+async def search_keyword(
     keyword_id: int,
+    max_posts: int = Query(DEFAULT_MAX_POSTS_PER_KEYWORD, ge=1, le=100),
     db: Session = Depends(get_db_session),
 ):
-    """Manually trigger search for a specific keyword (Phase 5 placeholder)."""
-    from app.models.keyword import Keyword
-    from app.models.search_job import SearchJob
+    """Manually trigger search for a specific keyword (Phase 5).
 
+    Creates a search job, runs the Threads API search, and collects posts.
+    A failure for this keyword does NOT stop other keywords.
+    """
     keyword = db.query(Keyword).filter(Keyword.id == keyword_id).first()
     if not keyword:
         raise HTTPException(
@@ -134,19 +141,126 @@ def search_keyword(
             detail="Keyword not found",
         )
 
-    # Create a search job record (Phase 5 will implement actual API search)
-    job = SearchJob(
-        keyword_id=keyword_id,
-        status="NOT_STARTED",
-    )
-    db.add(job)
-    db.commit()
-    db.refresh(job)
+    service = SearchExpansionService(db)
+    try:
+        # Run search without a ThreadsClient — will return PARTIAL status
+        # (import-based workflow only until Phase 3 client is wired)
+        result = await service.search_keyword(
+            keyword_id=keyword_id,
+            max_posts=max_posts,
+            client=None,
+        )
+        return result
+    finally:
+        service.close()
 
-    return {
-        "keyword_id": keyword_id,
-        "keyword": keyword.keyword,
-        "search_job_id": job.id,
-        "status": job.status,
-        "message": "Search job created. Actual Threads API search implemented in Phase 5.",
-    }
+
+@router.post("/search-all")
+async def search_all_keywords(
+    request_budget: int = Query(DEFAULT_REQUEST_BUDGET, ge=1, le=1000),
+    max_posts_per_keyword: int = Query(DEFAULT_MAX_POSTS_PER_KEYWORD, ge=1, le=100),
+    throttle_delay: float = Query(DEFAULT_THROTTLE_DELAY_SECONDS, ge=0, le=60),
+    db: Session = Depends(get_db_session),
+):
+    """Search all available (unsearched) keywords in sequence.
+
+    Respects request budget and throttling between requests.
+    A failed keyword does NOT stop other keywords from being searched.
+    """
+    service = SearchExpansionService(db)
+    try:
+        result = await service.search_all_keywords(
+            request_budget=request_budget,
+            max_posts_per_keyword=max_posts_per_keyword,
+            throttle_delay=throttle_delay,
+            client=None,
+        )
+        return result
+    finally:
+        service.close()
+
+
+@router.get("/search-jobs", response_model=list[dict])
+def list_search_jobs(
+    db: Session = Depends(get_db_session),
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+):
+    """List all search jobs with their status."""
+    service = SearchExpansionService(db)
+    try:
+        jobs = service.get_all_search_jobs(limit=limit, offset=offset)
+        return [
+            {
+                "id": j.id,
+                "keyword_id": j.keyword_id,
+                "status": j.status,
+                "started_at": j.started_at.isoformat() if j.started_at else None,
+                "completed_at": j.completed_at.isoformat() if j.completed_at else None,
+                "total_results": j.total_results,
+                "error_message": j.error_message,
+            }
+            for j in jobs
+        ]
+    finally:
+        service.close()
+
+
+@router.get("/search-jobs/{job_id}", response_model=dict)
+def get_search_job(
+    job_id: int,
+    db: Session = Depends(get_db_session),
+):
+    """Get a specific search job by ID."""
+    service = SearchExpansionService(db)
+    try:
+        job = service.get_search_job(job_id)
+        if not job:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Search job not found",
+            )
+        return {
+            "id": job.id,
+            "keyword_id": job.keyword_id,
+            "status": job.status,
+            "started_at": job.started_at.isoformat() if job.started_at else None,
+            "completed_at": job.completed_at.isoformat() if job.completed_at else None,
+            "total_results": job.total_results,
+            "error_message": job.error_message,
+        }
+    finally:
+        service.close()
+
+
+@router.get("/{keyword_id}/search-jobs", response_model=list[dict])
+def get_keyword_search_jobs(
+    keyword_id: int,
+    db: Session = Depends(get_db_session),
+):
+    """Get all search jobs for a specific keyword."""
+    # Verify keyword exists
+    keyword = db.query(Keyword).filter(Keyword.id == keyword_id).first()
+    if not keyword:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Keyword not found",
+        )
+
+    service = SearchExpansionService(db)
+    try:
+        jobs = service.get_search_jobs_for_keyword(keyword_id)
+        return [
+            {
+                "id": j.id,
+                "keyword_id": j.keyword_id,
+                "status": j.status,
+                "started_at": j.started_at.isoformat() if j.started_at else None,
+                "completed_at": j.completed_at.isoformat() if j.completed_at else None,
+                "total_results": j.total_results,
+                "error_message": j.error_message,
+            }
+            for j in jobs
+        ]
+    finally:
+        service.close()

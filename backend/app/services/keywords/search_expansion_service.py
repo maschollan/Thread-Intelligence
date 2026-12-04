@@ -172,7 +172,7 @@ class SearchExpansionService:
                     "status": "PARTIAL",
                     "posts_collected": 0,
                     "duplicates_skipped": 0,
-                    "message": "Search queued but no API client configured. Use import workflow.",
+                    "message": "Search queued but no Threads API client available. Use import workflow.",
                 }
 
             # Perform the actual API search
@@ -436,6 +436,7 @@ class SearchExpansionService:
                 relevance_score=relevance_score,
             )
             self.db.add(assoc)
+            self.db.flush()
 
     def close(self):
         self.db.close()

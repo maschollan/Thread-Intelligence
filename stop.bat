@@ -1,17 +1,6 @@
 @echo off
 chcp 65001 >nul
-echo ========================================
-echo  Menghentikan Threads Local Social Listening
-echo ========================================
-echo.
-
-echo Menghentikan proses backend (uvicorn)...
-taskkill /f /im uvicorn.exe >nul 2>&1
-taskkill /f /im python.exe >nul 2>&1
-
-echo Menghentikan proses frontend (vite / node)...
-taskkill /f /im node.exe >nul 2>&1
-
-echo.
-echo Proses selesai dihentikan.
-pause
+set "PROJECT_ROOT=%~dp0"
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_ROOT%stop_project.ps1"
+if errorlevel 1 pause
+exit /b %errorlevel%

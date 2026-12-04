@@ -21,7 +21,7 @@
         </a>
       </nav>
       <div class="mt-auto p-3 text-muted small text-center">
-        v1.0.0 · Phase 1
+        v1.0.0 · Fase 1-8
       </div>
     </aside>
 

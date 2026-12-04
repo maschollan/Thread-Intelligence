@@ -18,12 +18,19 @@ cryptography==43.0.1
 # NLP / Keyword discovery
 Sastrawi==1.0.1
 scikit-learn>=1.3,<1.7
-yake==0.7.1
+# yake==0.7.1  # Dihapus: memerlukan numpy<2.0.0, tidak tersedia untuk Python 3.13.
+# TF-IDF dari scikit-learn sudah cukup untuk keyword extraction.
+
+# Relationship analysis
+networkx==3.3
 
 # CORS and request handling (pulled by FastAPI, no explicit pin needed)
 
+# Automation scheduler (Phase 10)
+apscheduler==3.10.4
+pytz==2024.2
+
 # Future phases (listed here for reference, installed as needed):
-# apscheduler==3.10.4    # Automation scheduler
 # scikit-learn>=1.3,<1.7 # NLP / TF-IDF
 # pandas==2.2.3          # Data processing
 # networkx==3.3          # Graph analysis

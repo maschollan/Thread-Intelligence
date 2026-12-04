@@ -8,11 +8,11 @@ from pydantic import BaseModel, ConfigDict
 class KeywordBase(BaseModel):
     keyword: str
     normalized_keyword: str
-    frequency: int
+    frequency: Optional[int] = 0
     unique_post_count: int
     relevance_score: float
     search_status: str = "NOT_STARTED"
-    historical_frequency: int
+    historical_frequency: Optional[int] = 0
 
 
 class KeywordCreate(KeywordBase):

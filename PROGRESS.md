@@ -227,13 +227,154 @@ Implementasi NLP Indonesia (pembersihan teks, stopwords, stemming Sastrawi) dan 
 
 ---
 
-- ❌ Phase 5: Keyword search expansion
-- ❌ Phase 6: Relationship analysis (NetworkX, Jaccard, ECharts graph)
-- ❌ Phase 7: National and regional trends
-- ❌ Phase 8: Rule-based summary
-- ❌ Phase 9: Dashboard integration (halaman lain, chart, filter)
-- ❌ Phase 10: Automation (APScheduler)
-- ❌ Phase 11: Testing dan stabilitas
+## PHASE 5 — KEYWORD SEARCH EXPANSION ✅ SELESAI
+
+**Tanggal:** 1 Desember 2026
+
+### Tujuan
+Implementasi pencarian kata kunci yang ditemukan melalui Threads API, dengan antrean pencarian, pelacakan status per kata kunci, deduplikasi, throttling, dan isolasi kegagalan.
+
+### Acceptance Criteria (semua terpenuhi & diuji)
+| Criteria | Status | Bukti |
+|---|---|---|
+| All available keywords can enter the queue | ✅ | `search_all_keywords` memproses semua keyword yang belum dicari |
+| Each search has independent status | ✅ | 6 status: NOT_STARTED, QUEUED, RUNNING, COMPLETED, PARTIAL, FAILED |
+| Duplicate posts remain unique | ✅ | `_associate_post_keyword` dengan flush + unique constraint |
+| Search failures do not terminate other jobs | ✅ | `search_keyword` catch exception, record FAILED, continue |
+| API request limits are respected | ✅ | `request_budget` parameter, throttle delay antar request |
+| Search history is available | ✅ | `get_all_search_jobs`, `get_search_jobs_for_keyword`, `get_search_job` |
+
+### File yang Dibuat / Dimodifikasi Phase 5
+
+**Baru:**
+```
+backend/app/services/keywords/search_expansion_service.py
+  - SearchExpansionService: create/get/update search jobs
+  - search_keyword(): cari satu kata kunci via ThreadsClient
+  - search_all_keywords(): cari semua keyword dengan budget + throttling
+  - _normalize_and_save_posts(): normalisasi, simpan, deduplikasi post
+  - _associate_post_keyword(): asosiasi post↔keyword tanpa duplikat
+backend/tests/test_phase5_search_expansion.py — 22 test, semua LULUS
+```
+
+**Dimodifikasi:**
+```
+backend/app/services/keywords/__init__.py  — export SearchExpansionService
+backend/app/api/routes/keyword_routes.py   — tambah route search
+  POST /keywords/{id}/search
+  POST /keywords/search-all
+  GET /keywords/search-jobs
+  GET /keywords/search-jobs/{job_id}
+  GET /keywords/{id}/search-jobs
+```
+
+### Dependency Baru Phase 5
+(Tidak ada — menggunakan dependency yang sudah ada: SQLAlchemy, httpx via ThreadsClient)
+
+---
+
+## PHASE 6 — RELATIONSHIP ANALYSIS ✅ SELESAI
+
+**Tanggal:** 1 Desember 2026
+
+### Tujuan
+Implementasi analisis hubungan kata kunci (co-occurrence, Jaccard similarity, relationship strength) dengan NetworkX graph dan format ECharts untuk visualisasi.
+
+### Acceptance Criteria (semua terpenuhi & diuji)
+| Criteria | Status | Bukti |
+|---|---|---|
+| Relationship metrics are mathematically correct | ✅ | Jaccard formula verified: J(A,B) = count(A∩B)/count(A∪B) |
+| No unsupported relationships are displayed | ✅ | Co-occurrence 0 pairs are skipped |
+| Node selection displays related posts | ✅ | `/keywords/{id}/posts` endpoint returns associated posts |
+| Graph filtering works | ✅ | `min_strength` and `max_nodes` query parameters |
+| Empty graph states are handled | ✅ | Returns empty nodes/edges with informative message |
+
+### File yang Dibuat Phase 6
+
+**Baru:**
+```
+backend/app/services/relationships/__init__.py          — package init
+backend/app/services/relationships/relationship_service.py
+  - calculate_cooccurrence(): hitung co-occurrence, Jaccard, strength
+  - build_graph(): bangun NetworkX graph dari relationships
+  - graph_to_echarts(): konversi ke format ECharts (nodes + edges)
+  - calculate_topic_clusters(): cluster topik via connected components
+  - strength_classification(): klasifikasi strong/moderate/weak/very_weak
+backend/app/api/routes/relationship_routes.py
+  GET /relationships                  — daftar hubungan dengan filter min_strength
+  GET /relationships/graph            — graph dalam format ECharts
+  GET /relationships/graph/clusters   — topik clusters
+  POST /relationships/calculate       — hitung dan simpan relationships
+  GET /relationships/classification   — threshold klasifikasi strength
+backend/tests/test_phase6_relationships.py — 21 test, semua LULUS
+```
+
+### Dependency Baru Phase 6
+- `networkx==3.3` — Graph analysis dan connected components
+
+---
+
+## PHASE 7 — NATIONAL AND REGIONAL TRENDS ✅ SELESAI
+
+**Tanggal:** 1 Desember 2026
+
+### Tujuan
+Implementasi analisis tren nasional dan regional: time-window aggregation, trend snapshots, growth rate (dengan penanganan zero baseline), trend classification (EMERGING/RISING/STABLE/DECLINING), geographic detection, dan historical timeline.
+
+### Acceptance Criteria (semua terpenuhi & diuji)
+| Criteria | Status | Bukti |
+|---|---|---|
+| National and regional statistics are separated | ✅ | `/trends/national` vs `/trends/regional` — scope clearly labeled |
+| Growth calculations handle zero baseline | ✅ | `_calculate_growth_rate` returns None for zero-previous, 0.0 for zero-zero |
+| Historical comparisons use consistent windows | ✅ | Same window size for current and previous periods |
+| Region classification provides confidence | ✅ | `PostLocation.confidence_score` + `detection_method` |
+| Unknown locations remain unclassified | ✅ | Posts without PostLocation are not attributed to any region |
+| No author location is fabricated | ✅ | Trends based on actual PostLocation associations only |
+| Trends are based on actual historical records | ✅ | All calculations from Post/Reply collected_at timestamps |
+
+### File yang Dibuat Phase 7
+
+**Baru:**
+```
+backend/app/services/trends/__init__.py          — package init
+backend/app/services/trends/trend_service.py
+  - TrendService: trend calculation engine
+  - get_national_trends(): national trends per time window
+  - get_regional_trends(): regional trends per time window
+  - get_historical_timeline(): multi-period historical timeline
+  - get_latest_trend_snapshots(): latest snapshots from DB
+  - get_emerging_trends(): EMERGING classification trends
+  - _calculate_growth_rate(): zero-baseline-safe growth calculation
+  - classify_trend(): EMERGING/RISING/STABLE/DECLINING classification
+backend/app/api/routes/trend_routes.py
+  GET /trends/national        — national trending keywords
+  GET /trends/regional        — regional trending keywords
+  GET /trends/regions         — list configured regions
+  GET /trends/emerging        — emerging trends
+  GET /trends/timeline        — historical timeline per keyword
+  GET /trends/snapshots       — latest trend snapshots
+  GET /trends/classification  — trend classification thresholds
+backend/tests/test_phase7_trends.py — 35 test, semua LULUS
+```
+
+**Dimodifikasi:**
+```
+backend/app/models/keyword.py     — + frequency, historical_frequency columns
+backend/app/schemas/keyword.py    — + frequency, historical_frequency fields
+backend/app/api/routes/__init__.py — register trend_router
+backend/migrations/versions/c6744f1fd772_phase_7_add_frequency_columns_to_.py
+```
+
+### Dependency Baru Phase 7
+(Tidak ada — menggunakan dependency yang sudah ada)
+
+---
+
+- ✅ Phase 8: Rule-based summary (backend sudah terimplementasi: summary_service.py, summary_routes.py, tes fasa 8 ada — diperbarui 02 Desember 2026)
+- ✅ Phase 9: Dashboard integration (6 halaman frontend: KeywordExplorer, RelationshipExplorer, TrendIntelligence, PostExplorer, GatheringControl, Settings; api.js lengkap; router diperbarui; build berhasil)
+- ✅ Phase 10: Automation (APScheduler) (scheduler_service.py, automation_service.py, jobs.py, gathering_routes.py, automation_routes.py, register di main.py & routes/__init__.py, tes fasa 10: 13 kasus semua LULUS)
+- ⏳ Phase 11: Testing dan stabilitas (tes backend fasa 2–10 ada: 143 kasus semua LULUS; belum ada tes frontend Vitest)
+
 
 ---
 

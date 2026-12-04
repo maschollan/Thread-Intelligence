@@ -10,7 +10,11 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from typing import Optional
 
-import yake
+try:
+    import yake
+    YAKE_AVAILABLE = True
+except ImportError:
+    YAKE_AVAILABLE = False
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
@@ -109,6 +113,10 @@ class KeywordDiscoveryService:
     ) -> dict[str, float]:
         """Extract keywords using YAKE."""
         if not texts:
+            return {}
+
+        if not YAKE_AVAILABLE:
+            logger.warning("YAKE not installed, skipping YAKE keyword extraction.")
             return {}
 
         # Join all texts into a single document for YAKE
