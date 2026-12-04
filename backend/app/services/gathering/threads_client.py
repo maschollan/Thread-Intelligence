@@ -2,25 +2,33 @@
 
 Wraps Meta's official Threads API endpoints with:
 - HTTPX client with timeout and retry (exponential backoff)
-- Rate-limit detection and throttling
-- Token validation
-- Structured error logging
-- Safe cancellation
+- Rate-limit handling (including Retry-After)
+- Token validation and refresh
+- Key pagination for keyword search
+- Structured error logging without exposing tokens
 
 Never stores or returns access tokens to the frontend.
 """
 
+import asyncio
 import logging
 from typing import Any, Dict, Optional
-from datetime import datetime, timezone
 
 import httpx
-from fastapi import HTTPException, status
+from fastapi import status
 
 from app.services.oauth_service import OAuthService
-from app.core.config import settings
 
 logger = logging.getLogger("threads_intelligence.threads_client")
+
+# Fields requested for post/search results.
+POST_FIELDS = (
+    "id,username,text,permalink,media_type,is_reply,like_count,"
+    "reply_count,created_at"
+)
+
+# Threads keyword search supports TOP and RECENT.
+SEARCH_TYPES = ("TOP", "RECENT")
 
 
 class ThreadsApiError(Exception):
@@ -33,26 +41,31 @@ class ThreadsApiError(Exception):
         error_type: Optional[str] = None,
         error_subcode: Optional[int] = None,
         is_permanent: bool = False,
+        retry_after: Optional[float] = None,
     ):
         super().__init__(message)
         self.status_code = status_code
         self.error_type = error_type
         self.error_subcode = error_subcode
         self.is_permanent = is_permanent
+        self.retry_after = retry_after
 
 
 class ThreadsClient:
     """Official Threads API client with resilience patterns."""
 
-    # Threads API version — follows Meta Graph API versioning
-    API_VERSION = "v19.0"
-    BASE_URL = f"https://graph.facebook.com/{API_VERSION}"
+    # Threads API base (graph.threads.net, NOT graph.facebook.com).
+    API_VERSION = "v1.0"
+    BASE_URL = f"https://graph.threads.net/{API_VERSION}"
 
-    # Endpoints
-    TOKEN_EXCHANGE_URL = f"{BASE_URL}/oauth/access_token"
-    LONG_LIVED_TOKEN_URL = f"{BASE_URL}/oauth/access_token"
+    # OAuth endpoints.
+    TOKEN_EXCHANGE_URL = "https://graph.threads.net/oauth/access_token"
+    LONG_LIVED_TOKEN_URL = "https://graph.threads.net/access_token"
+    REFRESH_TOKEN_URL = "https://graph.threads.net/refresh_access_token"
+
+    # Data endpoints.
     USER_INFO_URL = f"{BASE_URL}/me"
-    KEYWORD_SEARCH_URL = f"{BASE_URL}/threads/search"
+    KEYWORD_SEARCH_URL = f"{BASE_URL}/keyword_search"
     POST_DETAIL_URL_TEMPLATE = f"{BASE_URL}/{{post_id}}"
     REPLIES_URL_TEMPLATE = f"{BASE_URL}/{{post_id}}/replies"
 
@@ -100,47 +113,57 @@ class ThreadsClient:
         self,
         method: str,
         url: str,
+        *,
         params: Optional[Dict[str, Any]] = None,
+        data: Optional[Dict[str, Any]] = None,
         json: Optional[Dict[str, Any]] = None,
+        authorized: bool = True,
     ) -> Dict[str, Any]:
         client = await self._get_client()
-        access_token = await self._valid_access_token()
-
-        # Merge access token into params
         request_params = dict(params or {})
-        request_params["access_token"] = access_token
+
+        if authorized:
+            request_params["access_token"] = await self._valid_access_token()
 
         last_error: Optional[Exception] = None
         for attempt in range(1, self.max_retries + 1):
             try:
                 logger.debug(
-                    "Threads API %s %s (attempt %d/%d)", method, url, attempt, self.max_retries
+                    "Threads API %s %s (attempt %d/%d)",
+                    method,
+                    url,
+                    attempt,
+                    self.max_retries,
                 )
                 response = await client.request(
-                    method, url, params=request_params, json=json
+                    method,
+                    url,
+                    params=request_params,
+                    data=data,
+                    json=json,
                 )
-                return await self._handle_response(response)
+                return await self._handle_response(response, authorized=authorized)
 
             except ThreadsApiError as exc:
                 last_error = exc
-                # Permanent errors (auth/permission) should not be retried
                 if exc.is_permanent:
                     logger.warning(
-                        "Permanent Threads API error: %s (type=%s)", exc, exc.error_type
+                        "Permanent Threads API error: %s (type=%s)",
+                        exc,
+                        exc.error_type,
                     )
                     raise
-                # Rate-limit or server error -> retry with backoff
+
                 if exc.status_code in (429, 500, 502, 503, 504):
-                    backoff = min(2 ** attempt, 30)
+                    backoff = exc.retry_after or min(2 ** attempt, 30)
                     logger.warning(
-                        "Threads API throttled (%s). Retrying in %ds...",
+                        "Threads API throttled (%s). Retrying in %.1fs...",
                         exc.status_code,
                         backoff,
                     )
-                    import asyncio
-
                     await asyncio.sleep(backoff)
                     continue
+
                 raise
 
             except httpx.RequestError as exc:
@@ -150,8 +173,6 @@ class ThreadsClient:
                     logger.warning(
                         "Request error: %s. Retrying in %ds...", exc, backoff
                     )
-                    import asyncio
-
                     await asyncio.sleep(backoff)
                     continue
                 raise
@@ -164,31 +185,44 @@ class ThreadsClient:
     # ------------------------------------------------------------------
     # Response handling
     # ------------------------------------------------------------------
-    async def _handle_response(self, response: httpx.Response) -> Dict[str, Any]:
+    async def _handle_response(
+        self, response: httpx.Response, authorized: bool = True
+    ) -> Dict[str, Any]:
         body: Dict[str, Any] = {}
         try:
-            body = response.json()
+            parsed = response.json()
+            if isinstance(parsed, dict):
+                body = parsed
+            else:
+                body = {"data": parsed}
         except Exception:  # pragma: no cover - non-JSON error body
             body = {"raw": response.text}
 
         if response.is_success:
             return body
 
-        # Extract Meta error structure
         error = body.get("error", {}) if isinstance(body, dict) else {}
         error_type = error.get("type")
         error_message = error.get("message", f"HTTP {response.status_code}")
         error_subcode = error.get("error_subcode")
 
-        # Map common Threads/Meta error conditions
+        retry_after: Optional[float] = None
+        if response.status_code == 429:
+            raw_retry_after = response.headers.get("Retry-After")
+            if raw_retry_after:
+                try:
+                    retry_after = float(raw_retry_after)
+                except ValueError:
+                    retry_after = None
+
         is_permanent = False
         if response.status_code == 401:
             is_permanent = True
-            # Token may be expired — mark invalid
-            token = self.oauth.get_token(self.user_id)
-            if token:
-                token.is_valid = False
-                self.oauth.db.commit()
+            if authorized:
+                token = self.oauth.get_token(self.user_id)
+                if token:
+                    token.is_valid = False
+                    self.oauth.db.commit()
         elif response.status_code == 403:
             is_permanent = True  # permission denied
         elif response.status_code == 429:
@@ -210,10 +244,11 @@ class ThreadsClient:
             error_type=error_type,
             error_subcode=error_subcode,
             is_permanent=is_permanent,
+            retry_after=retry_after,
         )
 
     # ------------------------------------------------------------------
-    # OAuth token exchange
+    # OAuth token exchange / refresh
     # ------------------------------------------------------------------
     async def exchange_code_for_token(
         self,
@@ -222,41 +257,50 @@ class ThreadsClient:
         client_secret: str,
         redirect_uri: str,
     ) -> Dict[str, Any]:
-        """Exchange authorization code for short-lived access token."""
-        params = {
+        """Exchange an authorization code for a short-lived access token."""
+        form = {
             "client_id": client_id,
             "client_secret": client_secret,
+            "grant_type": "authorization_code",
             "redirect_uri": redirect_uri,
             "code": code,
         }
-        result = await self._request("POST", self.TOKEN_EXCHANGE_URL, params=params)
+        result = await self._request(
+            "POST", self.TOKEN_EXCHANGE_URL, data=form, authorized=False
+        )
 
-        # Persist token
         access_token = result.get("access_token")
-        if access_token:
-            self.oauth.save_token(
-                user_id=self.user_id,
-                access_token=access_token,
-                token_type=result.get("token_type", "Bearer"),
-                expires_in=result.get("expires_in"),
-                scope=result.get("scope"),
+        if not access_token:
+            raise ThreadsApiError(
+                "Token exchange did not return an access token.",
+                status_code=status.HTTP_400_BAD_REQUEST,
+                is_permanent=True,
             )
+
+        self.oauth.save_token(
+            user_id=self.user_id,
+            access_token=access_token,
+            token_type=result.get("token_type", "Bearer"),
+            expires_in=result.get("expires_in"),
+            scope=result.get("scope"),
+        )
         return result
 
     async def exchange_for_long_lived_token(
         self,
-        client_id: str,
-        client_secret: str,
+        client_id: str = "",
+        client_secret: str = "",
     ) -> Dict[str, Any]:
-        """Exchange short-lived token for long-lived token (60 days)."""
+        """Exchange the current short-lived token for a long-lived token."""
         access_token = await self._valid_access_token()
         params = {
-            "grant_type": "fb_exchange_token",
-            "client_id": client_id,
+            "grant_type": "th_exchange_token",
             "client_secret": client_secret,
-            "fb_exchange_token": access_token,
+            "access_token": access_token,
         }
-        result = await self._request("POST", self.LONG_LIVED_TOKEN_URL, params=params)
+        result = await self._request(
+            "GET", self.LONG_LIVED_TOKEN_URL, params=params, authorized=False
+        )
 
         long_lived_token = result.get("access_token")
         if long_lived_token:
@@ -265,14 +309,37 @@ class ThreadsClient:
                 access_token=long_lived_token,
                 token_type=result.get("token_type", "Bearer"),
                 expires_in=result.get("expires_in"),
+                scope=result.get("scope"),
+            )
+        return result
+
+    async def refresh_access_token(self) -> Dict[str, Any]:
+        """Refresh a long-lived token before it expires."""
+        access_token = await self._valid_access_token()
+        params = {
+            "grant_type": "th_refresh_token",
+            "access_token": access_token,
+        }
+        result = await self._request(
+            "GET", self.REFRESH_TOKEN_URL, params=params, authorized=False
+        )
+
+        new_token = result.get("access_token")
+        if new_token:
+            self.oauth.save_token(
+                user_id=self.user_id,
+                access_token=new_token,
+                token_type=result.get("token_type", "Bearer"),
+                expires_in=result.get("expires_in"),
+                scope=result.get("scope"),
             )
         return result
 
     async def validate_token(self) -> Dict[str, Any]:
-        """Validate current access token via /me endpoint."""
-        access_token = await self._valid_access_token()
-        result = await self._request(
-            "GET", self.USER_INFO_URL, params={"fields": "id,username,threads_profile"}
+        """Validate the current access token via the /me endpoint."""
+        result = await self.get_current_user()
+        self.oauth.update_token_metadata(
+            self.user_id, username=result.get("username")
         )
         return result
 
@@ -280,7 +347,7 @@ class ThreadsClient:
     # Threads data endpoints
     # ------------------------------------------------------------------
     async def get_current_user(self) -> Dict[str, Any]:
-        """Get current authenticated user information."""
+        """Get the current authenticated user's id and username."""
         return await self._request(
             "GET", self.USER_INFO_URL, params={"fields": "id,username"}
         )
@@ -290,29 +357,56 @@ class ThreadsClient:
         keyword: str,
         search_type: str = "RECENT",
         max_results: int = 25,
-        since: Optional[str] = None,
-        until: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Search Threads for a keyword (authorized public keyword search).
+        """Search Threads for a keyword with cursor pagination.
 
-        Requires `threads_keyword_search` permission.
+        Requires the ``threads_keyword_search`` permission.
         """
-        params: Dict[str, Any] = {
-            "search_type": search_type,
-            "q": keyword,
-            "max_results": max_results,
-        }
-        if since:
-            params["since"] = since
-        if until:
-            params["until"] = until
-        return await self._request("GET", self.KEYWORD_SEARCH_URL, params=params)
+        normalized_type = (search_type or "RECENT").upper()
+        if normalized_type not in SEARCH_TYPES:
+            raise ValueError(
+                f"search_type harus salah satu dari {SEARCH_TYPES}, bukan {search_type!r}"
+            )
+
+        remaining = max(0, int(max_results))
+        if remaining == 0:
+            return {"data": [], "paging": {}}
+
+        collected: list[Dict[str, Any]] = []
+        after: Optional[str] = None
+        seen_cursors: set[str] = set()
+        last_paging: Dict[str, Any] = {}
+
+        while len(collected) < remaining:
+            page_size = min(remaining - len(collected), 100)
+            params: Dict[str, Any] = {
+                "q": keyword,
+                "search_type": normalized_type,
+                "fields": POST_FIELDS,
+                "limit": page_size,
+            }
+            if after:
+                params["after"] = after
+
+            result = await self._request("GET", self.KEYWORD_SEARCH_URL, params=params)
+            page_data = result.get("data") or []
+            if not isinstance(page_data, list):
+                page_data = []
+            collected.extend(page_data)
+
+            last_paging = result.get("paging") or {}
+            after = (last_paging.get("cursors") or {}).get("after")
+            if not after or not page_data or after in seen_cursors:
+                break
+            seen_cursors.add(after)
+
+        return {"data": collected[:remaining], "paging": last_paging}
 
     async def get_post(self, post_id: str) -> Dict[str, Any]:
         """Retrieve a single Threads post by ID."""
         url = self.POST_DETAIL_URL_TEMPLATE.format(post_id=post_id)
         return await self._request(
-            "GET", url, params={"fields": "id,username,text,permalink,media_type,is_reply,like_count,reply_count,created_at"}
+            "GET", url, params={"fields": POST_FIELDS}
         )
 
     async def get_post_replies(
@@ -322,11 +416,9 @@ class ThreadsClient:
     ) -> Dict[str, Any]:
         """Retrieve replies to a post (where authorized)."""
         url = self.REPLIES_URL_TEMPLATE.format(post_id=post_id)
+        limit = max(1, min(int(max_results), 100))
         return await self._request(
             "GET",
             url,
-            params={
-                "fields": "id,username,text,permalink,media_type,is_reply,like_count,reply_count,created_at",
-                "max_results": max_results,
-            },
+            params={"fields": POST_FIELDS, "limit": limit},
         )

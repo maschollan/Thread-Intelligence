@@ -14,6 +14,7 @@ class OAuthToken(Base):
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     user_id: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
     platform: Mapped[str] = mapped_column(String(50), nullable=False, default="threads")
+    username: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     access_token_encrypted: Mapped[str] = mapped_column(String(1024), nullable=False)
     token_type: Mapped[str] = mapped_column(String(50), nullable=False, default="Bearer")
     expires_at: Mapped[Optional[datetime]] = mapped_column(

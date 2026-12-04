@@ -1,0 +1,80 @@
+- generic [ref=f2e3]:
+  - complementary [ref=f2e4]:
+    - generic [ref=f2e5]: ThreadsIntel
+    - navigation [ref=f2e7]:
+      - generic [ref=f2e8]:
+        - generic [ref=f2e9]: 
+        - text: Overview
+      - generic [ref=f2e10]:
+        - generic [ref=f2e11]: 
+        - text: Keywords
+      - generic [ref=f2e12]:
+        - generic [ref=f2e13]: 
+        - text: Relationships
+      - generic [ref=f2e14]:
+        - generic [ref=f2e15]: 
+        - text: Trends
+      - generic [ref=f2e16]:
+        - generic [ref=f2e17]: 
+        - text: Posts
+      - generic [ref=f2e18]:
+        - generic [ref=f2e19]: 
+        - text: Gathering
+      - generic [ref=f2e20]:
+        - generic [ref=f2e21]: 
+        - text: Settings
+    - generic [ref=f2e22]: v1.0.0 · Fase 1-8
+  - main [ref=f2e23]:
+    - navigation [ref=f2e24]:
+      - generic [ref=f2e25]:
+        - button [ref=f2e26] [cursor=pointer]
+        - generic [ref=f2e28]: Threads Local Social Listening
+        - generic [ref=f2e29]: "Backend: Online"
+    - generic [ref=f2e32]:
+      - heading " Gathering Control" [level=2] [ref=f2e34]:
+        - generic [ref=f2e35]: 
+        - text: Gathering Control
+      - generic [ref=f2e36]:
+        - generic [ref=f2e39]:
+          - heading "API Connection" [level=5] [ref=f2e40]
+          - paragraph [ref=f2e41]: Status koneksi ke backend Threads API
+          - button " Cek Kesehatan API" [ref=f2e42] [cursor=pointer]:
+            - generic [ref=f2e43]: 
+            - text: Cek Kesehatan API
+        - generic [ref=f2e46]:
+          - heading "OAuth Status" [level=5] [ref=f2e47]
+          - paragraph [ref=f2e48]: Hubungkan akun Threads untuk mengaktifkan pencarian kata kunci.
+          - button " Hubungkan Akun Threads" [ref=f2e49] [cursor=pointer]:
+            - generic [ref=f2e50]: 
+            - text: Hubungkan Akun Threads
+          - button " Muat ulang status" [ref=f2e51] [cursor=pointer]:
+            - generic [ref=f2e52]: 
+            - text: Muat ulang status
+        - generic [ref=f2e55]:
+          - heading "Permission" [level=5] [ref=f2e56]
+          - paragraph [ref=f2e57]: Status izin API Threads
+          - paragraph [ref=f2e58]: Menunggu koneksi OAuth.
+      - generic [ref=f2e59]:
+        - heading "Kontrol Pengumpulan Data" [level=5] [ref=f2e61]
+        - generic [ref=f2e63]:
+          - button " Mulai Pengumpulan" [ref=f2e65] [cursor=pointer]:
+            - generic [ref=f2e66]: 
+            - text: Mulai Pengumpulan
+          - button " Hentikan" [ref=f2e68] [cursor=pointer]:
+            - generic [ref=f2e69]: 
+            - text: Hentikan
+          - button " Cari Kata Kunci" [ref=f2e71] [cursor=pointer]:
+            - generic [ref=f2e72]: 
+            - text: Cari Kata Kunci
+          - button " Cari Semua Kata Kunci" [ref=f2e74] [cursor=pointer]:
+            - generic [ref=f2e75]: 
+            - text: Cari Semua Kata Kunci
+          - button " Jalankan Analisis Lengkap" [ref=f2e77] [cursor=pointer]:
+            - generic [ref=f2e78]: 
+            - text: Jalankan Analisis Lengkap
+          - button " Nonaktifkan Otomatis" [ref=f2e80] [cursor=pointer]:
+            - generic [ref=f2e81]: 
+            - text: Nonaktifkan Otomatis
+      - generic [ref=f2e82]:
+        - heading "Riwayat Pengumpulan" [level=5] [ref=f2e84]
+        - generic [ref=f2e85]: Belum ada riwayat pengumpulan.

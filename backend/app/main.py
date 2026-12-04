@@ -1,14 +1,71 @@
+import logging
+from pathlib import Path
+
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-import logging
+from sqlalchemy import text
 
 logger = logging.getLogger(__name__)
+
+# Prevent HTTP client logs from leaking access_token query parameters.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 from app.core.config import settings
 from app.api.routes import api_router
 from app.database.session import engine
-from app.database.base import Base
 from app.scheduler import scheduler_service
+
+_BACKEND_DIR = Path(__file__).resolve().parent.parent
+
+
+def get_schema_revision() -> str | None:
+    """Return the Alembic revision stored in the database, if available."""
+    try:
+        with engine.connect() as connection:
+            row = connection.execute(
+                text("SELECT version_num FROM alembic_version LIMIT 1")
+            ).fetchone()
+            return str(row[0]) if row and row[0] else None
+    except Exception as exc:  # pragma: no cover - diagnostic path
+        logger.debug("Unable to read alembic_version: %s", exc)
+        return None
+
+
+def get_head_revision() -> str | None:
+    """Return the latest migration revision from the Alembic scripts."""
+    config = Config(str(_BACKEND_DIR / "migrations" / "alembic.ini"))
+    config.set_main_option("script_location", str(_BACKEND_DIR / "migrations"))
+    return ScriptDirectory.from_config(config).get_current_head()
+
+
+def verify_database_schema() -> None:
+    """Fail fast when the database is missing or behind the migration head."""
+    if not settings.VERIFY_DATABASE_SCHEMA:
+        logger.warning("Database schema verification is disabled.")
+        return
+
+    current = get_schema_revision()
+    head = get_head_revision()
+
+    if not head:
+        raise RuntimeError(
+            "Tidak ada file migrasi Alembic. Jalankan migrasi terlebih dahulu."
+        )
+    if not current:
+        raise RuntimeError(
+            "Database belum dimigrasi (alembic_version kosong). "
+            "Jalankan: python -m alembic -c migrations/alembic.ini upgrade head"
+        )
+    if current != head:
+        raise RuntimeError(
+            f"Versi database {current} tidak sama dengan head migrasi {head}. "
+            "Jalankan: python -m alembic -c migrations/alembic.ini upgrade head"
+        )
+
+    logger.info("Database schema is at migration head: %s", current)
 
 
 def create_application() -> FastAPI:
@@ -33,22 +90,38 @@ def create_application() -> FastAPI:
 
     @application.get("/health", tags=["Health"])
     async def health_check():
+        schema_revision = get_schema_revision()
         return {
-            "status": "healthy",
+            "status": "healthy" if schema_revision else "degraded",
             "service": "threads-intelligence-backend",
             "version": "1.0.0",
             "database": "sqlite",
+            "schema_version": schema_revision or "unknown",
         }
 
     @application.on_event("startup")
     def on_startup():
-        # Ensure base tables are creatable. Alembic manages schema migrations.
-        Base.metadata.create_all(bind=engine)
+        verify_database_schema()
 
         # Initialize and start APScheduler (Phase 10).
         # Scheduler configuration persists across restarts via SQLAlchemyJobStore.
         scheduler_service.start()
         scheduler_service.recover_unfinished_jobs()
+
+        # Token refresh is independent of automation: the OAuth credential must
+        # stay alive even when scheduled gathering is disabled.
+        if scheduler_service.started:
+            from app.scheduler.token_refresh import (
+                TOKEN_REFRESH_JOB_ID,
+                refresh_threads_token_if_needed,
+            )
+
+            scheduler_service.add_cron_job(
+                refresh_threads_token_if_needed,
+                id=TOKEN_REFRESH_JOB_ID,
+                hour=3,
+                minute=0,
+            )
 
         # Restore enabled jobs from settings.
         if scheduler_service.started and scheduler_service.scheduler:

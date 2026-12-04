@@ -24,9 +24,33 @@
         <div class="card">
           <div class="card-body">
             <h5 class="card-title">OAuth Status</h5>
-            <p class="card-text text-muted">Status token Meta Threads API</p>
-            <button class="btn btn-outline-primary w-100" @click="checkAuthStatus">
-              <i class="bi bi-key me-1"></i>Cek Status OAuth
+            <template v-if="authStatus.connected">
+              <p class="mb-1">
+                <span class="badge bg-success me-1">Terhubung</span>
+                <strong v-if="authStatus.username">@{{ authStatus.username }}</strong>
+              </p>
+              <p class="small text-muted mb-2">
+                Token berlaku sampai: {{ formatDate(authStatus.expires_at) }}
+              </p>
+              <button class="btn btn-outline-danger w-100" @click="disconnectThreads">
+                <i class="bi bi-plug me-1"></i>Putuskan Akun Threads
+              </button>
+            </template>
+            <template v-else>
+              <p class="card-text text-muted small">
+                Hubungkan akun Threads untuk mengaktifkan pencarian kata kunci.
+              </p>
+              <button
+                class="btn btn-primary w-100"
+                :disabled="connecting"
+                @click="connectThreads"
+              >
+                <i class="bi bi-threads me-1"></i>
+                {{ connecting ? "Mengarahkan..." : "Hubungkan Akun Threads" }}
+              </button>
+            </template>
+            <button class="btn btn-link btn-sm w-100 mt-2" @click="loadAuthStatus">
+              <i class="bi bi-arrow-clockwise me-1"></i>Muat ulang status
             </button>
           </div>
         </div>
@@ -35,10 +59,19 @@
         <div class="card">
           <div class="card-body">
             <h5 class="card-title">Permission</h5>
-            <p class="card-text text-muted">Status izin API Threads</p>
-            <button class="btn btn-outline-primary w-100" @click="checkAuthStatus">
-              <i class="bi bi-shield-check me-1"></i>Cek Permission
-            </button>
+            <p class="card-text text-muted small">Status izin API Threads</p>
+            <template v-if="authStatus.connected">
+              <span
+                class="badge"
+                :class="authStatus.keyword_search_granted ? 'bg-success' : 'bg-warning text-dark'"
+              >
+                {{ authStatus.keyword_search_granted ? "Keyword search aktif" : "Keyword search belum disetujui" }}
+              </span>
+              <div class="small text-muted mt-2">
+                {{ authStatus.scopes && authStatus.scopes.length ? authStatus.scopes.join(", ") : "Scope tidak tersedia" }}
+              </div>
+            </template>
+            <p v-else class="small text-muted mb-0">Menunggu koneksi OAuth.</p>
           </div>
         </div>
       </div>
@@ -78,8 +111,8 @@
           </div>
           <div class="col-md-3">
             <button
-              class="btn" :class="autoGathering ? 'btn btn-success' : 'btn btn-outline-secondary'"
-              w-100
+              class="btn w-100"
+              :class="autoGathering ? 'btn-success' : 'btn-outline-secondary'"
               @click="toggleAutomation"
             >
               <i class="bi bi-clock me-1"></i>{{ autoGathering ? "Aktifkan Otomatis" : "Nonaktifkan Otomatis" }}
@@ -131,6 +164,7 @@
 
 <script setup>
 import { ref, onMounted } from "vue";
+import { useRoute, useRouter } from "vue-router";
 import {
   startGathering as startGatheringApi,
   stopGathering as stopGatheringApi,
@@ -138,13 +172,27 @@ import {
   getGatheringHistory,
   getAutomationStatus,
   toggleAutomation as toggleAutomationApi,
+  authConnect as authConnectApi,
+  authStatus as getAuthStatusApi,
+  authDisconnect as authDisconnectApi,
 } from "@/services/api";
 
+const route = useRoute();
+const router = useRouter();
+
 const loading = ref(false);
+const connecting = ref(false);
 const error = ref(null);
 const message = ref(null);
 const history = ref([]);
 const autoGathering = ref(false);
+const authStatus = ref({
+  connected: false,
+  username: null,
+  expires_at: null,
+  scopes: [],
+  keyword_search_granted: false,
+});
 
 const getStatusBadge = (status) => {
   const map = {
@@ -168,10 +216,48 @@ const checkHealth = async () => {
   }
 };
 
-const checkAuthStatus = async () => {
+const formatDate = (value) => {
+  if (!value) return "-";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleString("id-ID");
+};
+
+const loadAuthStatus = async () => {
   try {
-    const res = await getAutomationStatus();
-    message.value = `OAuth status: ${res.data.automation_enabled ? "Enabled" : "Disabled"}`;
+    const res = await getAuthStatusApi();
+    authStatus.value = res.data || { connected: false, scopes: [] };
+  } catch (e) {
+    error.value = e.message;
+  }
+};
+
+const connectThreads = async () => {
+  connecting.value = true;
+  error.value = null;
+  message.value = null;
+  try {
+    const res = await authConnectApi();
+    const authUrl = res.data.auth_url || res.data.authorization_url;
+    if (!authUrl) {
+      throw new Error("Backend tidak mengembalikan URL OAuth.");
+    }
+    window.location.href = authUrl;
+  } catch (e) {
+    error.value = e.message;
+  } finally {
+    connecting.value = false;
+  }
+};
+
+const disconnectThreads = async () => {
+  if (!confirm("Putuskan akun Threads dari aplikasi ini?")) return;
+  error.value = null;
+  message.value = null;
+  try {
+    await authDisconnectApi();
+    message.value = "Akun Threads berhasil diputuskan.";
+    await loadAuthStatus();
   } catch (e) {
     error.value = e.message;
   }
@@ -262,8 +348,32 @@ const loadHistory = async () => {
   }
 };
 
+const oauthErrorMessages = {
+  state_invalid: "Sesi OAuth tidak valid atau sudah kedaluwarsa. Silakan hubungkan ulang.",
+  access_denied: "Izin akses Threads ditolak.",
+  missing_code: "Kode otorisasi Threads tidak ditemukan.",
+  not_configured: "Kredensial Threads belum diisi di backend/.env.",
+  token_exchange_failed: "Pertukaran token dengan Threads gagal. Periksa log backend.",
+};
+
 onMounted(() => {
+  if (route.query.connected === "1") {
+    const username = route.query.username ? ` (@${route.query.username})` : "";
+    message.value = `Akun Threads${username} berhasil terhubung.`;
+    if (route.query.keyword_search === "0") {
+      message.value +=
+        " Izin keyword search belum disetujui; pencarian hanya mencakup konten yang diizinkan.";
+    }
+    router.replace({ path: "/gathering" });
+  } else if (route.query.oauth_error) {
+    error.value =
+      oauthErrorMessages[route.query.oauth_error] ||
+      "Koneksi OAuth gagal. Silakan coba lagi.";
+    router.replace({ path: "/gathering" });
+  }
+
   loadHistory();
+  loadAuthStatus();
   getAutomationStatus()
     .then((res) => {
       autoGathering.value = res.data.automation_enabled || false;

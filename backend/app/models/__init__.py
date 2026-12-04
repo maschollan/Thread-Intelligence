@@ -15,6 +15,7 @@ from app.models.trend_snapshot import TrendSnapshot  # noqa: F401
 from app.models.summary import Summary  # noqa: F401
 from app.models.setting import Setting  # noqa: F401
 from app.models.oauth_token import OAuthToken  # noqa: F401
+from app.models.oauth_state import OAuthState  # noqa: F401
 from app.models.api_permission import ApiPermission  # noqa: F401
 
 __all__ = [
@@ -33,5 +34,6 @@ __all__ = [
     "Summary",
     "Setting",
     "OAuthToken",
+    "OAuthState",
     "ApiPermission",
 ]

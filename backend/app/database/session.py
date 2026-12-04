@@ -1,11 +1,16 @@
 """SQLAlchemy database session and engine configuration."""
 
+import logging
+
 from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import sessionmaker
 
 from app.core.config import settings
 from app.database.base import Base
+
+logger = logging.getLogger(__name__)
+logger.info("Using database: %s", settings.DATABASE_URL)
 
 
 # Create synchronous SQLite engine.

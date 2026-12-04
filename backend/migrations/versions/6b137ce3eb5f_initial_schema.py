@@ -1,11 +1,8 @@
-"""Alembic script template."""
+"""Initial schema.
 
-"""Phase 4: keyword discovery models and service
-
-Revision ID: 250d4f5959a7
-Revises: 9e53a74cb51f
-Create Date: 2026-11-30 09:16:04.922449
-
+Revision ID: 6b137ce3eb5f
+Revises:
+Create Date: 2026-12-04 11:27:35.886265
 """
 from typing import Sequence, Union
 
@@ -14,8 +11,8 @@ import sqlalchemy as sa
 
 
 # revision identifiers, used by Alembic.
-revision = '250d4f5959a7'
-down_revision = '9e53a74cb51f'
+revision = '6b137ce3eb5f'
+down_revision = None
 branch_labels = None
 depends_on = None
 
@@ -60,6 +57,8 @@ def upgrade() -> None:
     sa.Column('id', sa.Integer(), autoincrement=True, nullable=False),
     sa.Column('keyword', sa.String(length=255), nullable=False),
     sa.Column('normalized_keyword', sa.String(length=255), nullable=False),
+    sa.Column('frequency', sa.Integer(), nullable=True),
+    sa.Column('historical_frequency', sa.Integer(), nullable=True),
     sa.Column('created_at', sa.DateTime(timezone=True), server_default=sa.text('(CURRENT_TIMESTAMP)'), nullable=False),
     sa.PrimaryKeyConstraint('id'),
     sa.UniqueConstraint('normalized_keyword')
