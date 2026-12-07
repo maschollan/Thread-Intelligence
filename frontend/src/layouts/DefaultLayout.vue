@@ -9,16 +9,17 @@
         <span class="fw-bold fs-4">Threads<span class="text-primary">Intel</span></span>
       </div>
       <nav class="nav flex-column p-2">
-        <a
+        <router-link
           v-for="item in navItems"
           :key="item.name"
           :to="item.path"
           class="nav-link"
           :class="{ active: $route.path === item.path }"
+          @click="closeSidebar"
         >
           <i :class="item.icon" class="me-2"></i>
           {{ item.label }}
-        </a>
+        </router-link>
       </nav>
       <div class="mt-auto p-3 text-muted small text-center">
         v1.0.0 · Fase 1-8

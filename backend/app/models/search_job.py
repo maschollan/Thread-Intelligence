@@ -23,6 +23,9 @@ class SearchJob(Base):
         DateTime(timezone=True), nullable=True
     )
     total_results: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    attempts: Mapped[int] = mapped_column(
+        Integer, default=0, nullable=False, server_default="0"
+    )
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     keyword: Mapped["Keyword"] = relationship("Keyword")

@@ -37,8 +37,12 @@ class SchedulerService:
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
-    def start(self) -> None:
-        """Start the scheduler (idempotent)."""
+    def start(self, paused: bool = False) -> None:
+        """Start the scheduler (idempotent).
+
+        ``paused=True`` lets startup remove stale persisted jobs before any
+        missed run can fire.
+        """
         if self._started:
             logger.warning("Scheduler already started.")
             return
@@ -62,9 +66,15 @@ class SchedulerService:
             timezone=pytz_timezone("Asia/Jakarta"),
         )
 
-        self._scheduler.start()
+        self._scheduler.start(paused=paused)
         self._started = True
-        logger.info("APScheduler started with persistent job store.")
+        logger.info("APScheduler started with persistent job store (paused=%s).", paused)
+
+    def resume(self) -> None:
+        """Resume a scheduler that was started paused."""
+        if self._scheduler and self._started:
+            self._scheduler.resume()
+            logger.info("APScheduler resumed.")
 
     def shutdown(self) -> None:
         """Shutdown the scheduler gracefully."""

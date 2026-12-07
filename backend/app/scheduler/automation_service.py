@@ -1,8 +1,7 @@
-"""Automation service for Phase 10.
+"""Automation service for the gathering and analysis pipeline.
 
-Orchestrates the gathering -> processing -> keyword discovery -> expansion ->
-relationship -> trend -> summary pipeline. Shares the same service layer for
-both manual and automatic execution.
+Orchestrates gathering/search -> keyword discovery -> relationship -> trend ->
+summary. The same service layer is shared by manual triggers and scheduled jobs.
 
 Job statuses (PLAN.md sections 5.3 and 15):
 - PENDING, RUNNING, COMPLETED, PARTIAL, FAILED, CANCELLED
@@ -17,13 +16,29 @@ from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_db_session
 from app.models.gathering_job import GatheringJob
+from app.models.keyword import Keyword
+from app.models.post import Post
+from app.models.reply import Reply
 from app.models.setting import Setting
-from app.services.import_service import ImportService
+from app.scheduler import scheduler_service
+from app.scheduler.constants import (
+    JOB_GATHERING,
+    JOB_KEYWORD_DISCOVERY,
+    JOB_KEYWORD_EXPANSION,
+    JOB_RELATIONSHIP_ANALYSIS,
+    JOB_SUMMARY_GENERATION,
+    JOB_TREND_ANALYSIS,
+)
+from app.services.gathering.threads_client import (
+    ThreadsAuthRequiredError,
+    ThreadsClient,
+    build_threads_client,
+)
 from app.services.keywords.keyword_service import KeywordDiscoveryService
 from app.services.keywords.search_expansion_service import SearchExpansionService
 from app.services.relationships.relationship_service import RelationshipService
-from app.services.trends.trend_service import TrendService
 from app.services.summarization.summary_service import SummaryService
+from app.services.trends.trend_service import TrendService
 
 logger = logging.getLogger("threads_intelligence.automation")
 
@@ -32,11 +47,10 @@ DEFAULT_GATHERING_INTERVAL_MINUTES = 60
 DEFAULT_KEYWORD_DISCOVERY_INTERVAL_HOURS = 6
 DEFAULT_TREND_SNAPSHOT_INTERVAL_MINUTES = 60
 
-# Job IDs
-JOB_GATHERING = "gathering_job"
-JOB_KEYWORD_DISCOVERY = "keyword_discovery_job"
-JOB_TREND_SNAPSHOT = "trend_snapshot_job"
-JOB_SUMMARY_GENERATION = "summary_generation_job"
+# Backwards-compatible alias.
+JOB_TREND_SNAPSHOT = JOB_TREND_ANALYSIS
+
+FATAL_PIPELINE_STAGES = ("gathering", "keyword_discovery")
 
 
 class AutomationService:
@@ -84,18 +98,46 @@ class AutomationService:
     def set_automation_enabled(self, enabled: bool) -> None:
         self._set_setting("automation_enabled", "true" if enabled else "false")
 
+    def enable_automation(self) -> None:
+        """Persist the enabled flag and (re)register every scheduled job."""
+        from app.scheduler.registry import register_automation_jobs
+
+        self.set_automation_enabled(True)
+        if not scheduler_service.started:
+            scheduler_service.start()
+        register_automation_jobs(self.get_gathering_interval_minutes())
+
+    def disable_automation(self) -> None:
+        """Persist the disabled flag and remove persisted jobs.
+
+        Removing (not only pausing) is important because APScheduler restores
+        jobs from its SQLAlchemy job store on the next startup.
+        """
+        from app.scheduler.registry import remove_automation_jobs
+
+        self.set_automation_enabled(False)
+        remove_automation_jobs()
+
     # ------------------------------------------------------------------
-    # Gathering job record
+    # Job records
     # ------------------------------------------------------------------
-    def _create_gathering_job_record(self, job_type: str) -> GatheringJob:
+    def create_job_record(self, job_type: str) -> GatheringJob:
+        """Create a PENDING job record and commit it immediately."""
         job = GatheringJob(
             job_type=job_type,
             status="PENDING",
             started_at=datetime.now(timezone.utc),
         )
         self.db.add(job)
-        self.db.flush()
+        self.db.commit()
+        self.db.refresh(job)
         return job
+
+    def get_job(self, job_id: int) -> Optional[GatheringJob]:
+        return self.db.query(GatheringJob).filter(GatheringJob.id == job_id).first()
+
+    def _create_gathering_job_record(self, job_type: str) -> GatheringJob:
+        return self.create_job_record(job_type)
 
     def _update_gathering_job(
         self,
@@ -107,6 +149,8 @@ class AutomationService:
         error_message: Optional[str] = None,
     ) -> None:
         job.status = status
+        if job.started_at is None:
+            job.started_at = datetime.now(timezone.utc)
         if status in ("COMPLETED", "PARTIAL", "FAILED", "CANCELLED"):
             job.completed_at = datetime.now(timezone.utc)
         if total_requests is not None:
@@ -120,30 +164,99 @@ class AutomationService:
         self.db.commit()
 
     # ------------------------------------------------------------------
+    # Async helpers
+    # ------------------------------------------------------------------
+    @staticmethod
+    async def _run_search_all(
+        service: SearchExpansionService,
+        client: ThreadsClient,
+        **kwargs,
+    ) -> dict:
+        """Run search expansion and always close the HTTP client."""
+        try:
+            return await service.search_all_keywords(client=client, **kwargs)
+        finally:
+            await client.close()
+
+    # ------------------------------------------------------------------
     # Pipeline stages
     # ------------------------------------------------------------------
-    def run_gathering(self, max_posts_per_keyword: int = 25) -> dict:
-        """Stage 1: Gathering (manual trigger or scheduled).
-
-        Uses import workflow when no Threads API client is configured.
-        """
-        job = self._create_gathering_job_record("gathering")
+    def run_gathering(
+        self,
+        max_posts_per_keyword: int = 25,
+        job: Optional[GatheringJob] = None,
+    ) -> dict:
+        """Stage 1: gather posts through the Threads keyword search API."""
+        job = job or self._create_gathering_job_record("gathering")
         try:
             self._update_gathering_job(job, status="RUNNING")
 
-            # Import service handles CSV/JSON import (works without Threads API)
-            import_service = ImportService(self.db)
-            # No file to import by default; gathering is a placeholder
-            # when Threads API credentials are not configured.
+            try:
+                client = build_threads_client(self.db)
+            except ThreadsAuthRequiredError as exc:
+                self._update_gathering_job(
+                    job, status="FAILED", error_message=str(exc)
+                )
+                return {
+                    "job_id": job.id,
+                    "status": "FAILED",
+                    "error": str(exc),
+                }
+
+            # Gathering cannot search without keywords. Discover them first
+            # when the database has none yet.
+            if self.db.query(Keyword).count() == 0:
+                discovery = self.run_keyword_discovery()
+                if (
+                    discovery.get("status") == "FAILED"
+                    or discovery.get("keywords_discovered", 0) == 0
+                ):
+                    message = (
+                        "Belum ada keyword untuk dicari. Impor data terlebih "
+                        "dahulu atau jalankan penemuan kata kunci."
+                    )
+                    self._update_gathering_job(
+                        job, status="FAILED", error_message=message
+                    )
+                    return {
+                        "job_id": job.id,
+                        "status": "FAILED",
+                        "error": message,
+                        "discovery": discovery,
+                    }
+
+            service = SearchExpansionService(self.db)
+            result = asyncio.run(
+                self._run_search_all(
+                    service,
+                    client,
+                    max_posts_per_keyword=max_posts_per_keyword,
+                )
+            )
+
+            total_collected = sum(
+                int(item.get("posts_collected", 0))
+                for item in result.get("results", [])
+            )
+            total_duplicates = sum(
+                int(item.get("duplicates_skipped", 0))
+                for item in result.get("results", [])
+            )
+            status = result.get("status", "FAILED")
             self._update_gathering_job(
                 job,
-                status="COMPLETED",
-                total_collected=0,
+                status=status,
+                total_requests=result.get("searched_count", 0),
+                total_collected=total_collected,
+                total_duplicates=total_duplicates,
             )
             return {
                 "job_id": job.id,
-                "status": "COMPLETED",
-                "message": "Gathering completed.",
+                "status": status,
+                "searched_count": result.get("searched_count", 0),
+                "budget_remaining": result.get("budget_remaining", 0),
+                "total_collected": total_collected,
+                "results": result.get("results", []),
             }
         except Exception as exc:  # pragma: no cover - defensive
             logger.exception("Gathering job %d failed", job.id)
@@ -154,30 +267,68 @@ class AutomationService:
                 "error": str(exc),
             }
 
-    def run_keyword_discovery(self, top_n: int = 20) -> dict:
-        """Stage 2: Keyword discovery from gathered posts."""
-        job = self._create_gathering_job_record("keyword_discovery")
+    def run_keyword_discovery(
+        self,
+        top_n: int = 20,
+        job: Optional[GatheringJob] = None,
+    ) -> dict:
+        """Stage 2: keyword discovery from gathered posts and replies."""
+        job = job or self._create_gathering_job_record("keyword_discovery")
         try:
             self._update_gathering_job(job, status="RUNNING")
 
-            # Gather all post texts for keyword extraction
-            from app.models.post import Post
             posts = self.db.query(Post).all()
-            texts = [p.content or "" for p in posts if p.content]
+            texts = [
+                post.content or post.cleaned_content
+                for post in posts
+                if (post.content or post.cleaned_content)
+            ]
+
+            replies = self.db.query(Reply).all()
+            texts.extend(
+                reply.content or reply.cleaned_content
+                for reply in replies
+                if (reply.content or reply.cleaned_content)
+            )
+
+            if not texts:
+                message = "Belum ada data post atau reply untuk dianalisis."
+                self._update_gathering_job(
+                    job, status="FAILED", error_message=message
+                )
+                return {
+                    "job_id": job.id,
+                    "status": "FAILED",
+                    "keywords_discovered": 0,
+                    "error": message,
+                }
 
             service = KeywordDiscoveryService(self.db)
-            result = service.discover_keywords(texts=texts, top_n=top_n, batch_type="scheduled_discovery")
+            result = service.discover_keywords(
+                texts=texts,
+                top_n=top_n,
+                batch_type="scheduled_discovery",
+            )
+            keywords_discovered = len(result.get("keywords", []))
+            status = "COMPLETED" if keywords_discovered > 0 else "FAILED"
+            error_message = (
+                None
+                if keywords_discovered > 0
+                else "Tidak ada keyword yang ditemukan dari data yang ada."
+            )
 
             self._update_gathering_job(
                 job,
-                status="COMPLETED",
-                total_collected=len(result.get("keywords", [])),
+                status=status,
+                total_collected=keywords_discovered,
+                error_message=error_message,
             )
             return {
                 "job_id": job.id,
-                "status": "COMPLETED",
-                "keywords_discovered": len(result.get("keywords", [])),
+                "status": status,
+                "keywords_discovered": keywords_discovered,
                 "message": result.get("message", ""),
+                "error": error_message,
             }
         except Exception as exc:  # pragma: no cover - defensive
             logger.exception("Keyword discovery job %d failed", job.id)
@@ -188,25 +339,53 @@ class AutomationService:
                 "error": str(exc),
             }
 
-    def run_keyword_expansion(self, request_budget: int = 50) -> dict:
-        """Stage 3: Keyword search expansion (search all discovered keywords)."""
-        job = self._create_gathering_job_record("keyword_expansion")
+    def run_keyword_expansion(
+        self,
+        request_budget: int = 50,
+        job: Optional[GatheringJob] = None,
+    ) -> dict:
+        """Stage 3: search all discovered keywords through the Threads API."""
+        job = job or self._create_gathering_job_record("keyword_expansion")
         try:
             self._update_gathering_job(job, status="RUNNING")
 
-            service = SearchExpansionService(self.db)
-            result = asyncio.run(service.search_all_keywords(request_budget=request_budget))
+            try:
+                client = build_threads_client(self.db)
+            except ThreadsAuthRequiredError as exc:
+                self._update_gathering_job(
+                    job, status="FAILED", error_message=str(exc)
+                )
+                return {
+                    "job_id": job.id,
+                    "status": "FAILED",
+                    "error": str(exc),
+                }
 
+            service = SearchExpansionService(self.db)
+            result = asyncio.run(
+                self._run_search_all(
+                    service,
+                    client,
+                    request_budget=request_budget,
+                )
+            )
+
+            total_collected = sum(
+                int(item.get("posts_collected", 0))
+                for item in result.get("results", [])
+            )
             self._update_gathering_job(
                 job,
-                status=result.get("status", "PARTIAL"),
-                total_collected=result.get("searched_count", 0),
+                status=result.get("status", "FAILED"),
+                total_requests=result.get("searched_count", 0),
+                total_collected=total_collected,
             )
             return {
                 "job_id": job.id,
-                "status": result.get("status", "PARTIAL"),
+                "status": result.get("status", "FAILED"),
                 "searched_count": result.get("searched_count", 0),
                 "budget_remaining": result.get("budget_remaining", 0),
+                "total_collected": total_collected,
                 "results": result.get("results", []),
             }
         except Exception as exc:  # pragma: no cover - defensive
@@ -218,9 +397,12 @@ class AutomationService:
                 "error": str(exc),
             }
 
-    def run_relationship_analysis(self) -> dict:
-        """Stage 4: Keyword relationship analysis (co-occurrence, Jaccard)."""
-        job = self._create_gathering_job_record("relationship_analysis")
+    def run_relationship_analysis(
+        self,
+        job: Optional[GatheringJob] = None,
+    ) -> dict:
+        """Stage 4: keyword relationship analysis (co-occurrence, Jaccard)."""
+        job = job or self._create_gathering_job_record("relationship_analysis")
         try:
             self._update_gathering_job(job, status="RUNNING")
 
@@ -231,7 +413,7 @@ class AutomationService:
             return {
                 "job_id": job.id,
                 "status": "COMPLETED",
-                "relationships_calculated": result.get("total_relationships", 0),
+                "relationships_calculated": result.get("total_pairs", 0),
                 "message": result.get("message", ""),
             }
         except Exception as exc:  # pragma: no cover - defensive
@@ -243,9 +425,13 @@ class AutomationService:
                 "error": str(exc),
             }
 
-    def run_trend_analysis(self, window: str = "24h") -> dict:
-        """Stage 5: Trend analysis (national + regional snapshots)."""
-        job = self._create_gathering_job_record("trend_analysis")
+    def run_trend_analysis(
+        self,
+        window: str = "24h",
+        job: Optional[GatheringJob] = None,
+    ) -> dict:
+        """Stage 5: trend analysis (national + regional snapshots)."""
+        job = job or self._create_gathering_job_record("trend_analysis")
         try:
             self._update_gathering_job(job, status="RUNNING")
 
@@ -257,8 +443,8 @@ class AutomationService:
                 "job_id": job.id,
                 "status": "COMPLETED",
                 "window": window,
-                "national_trends": len(national),
-                "message": f"Trend analysis completed for window {window}.",
+                "national_trends": national.get("total_keywords", 0),
+                "message": national.get("message", f"Trend analysis completed for window {window}."),
             }
         except Exception as exc:  # pragma: no cover - defensive
             logger.exception("Trend analysis job %d failed", job.id)
@@ -269,9 +455,12 @@ class AutomationService:
                 "error": str(exc),
             }
 
-    def run_summary_generation(self) -> dict:
-        """Stage 6: Rule-based summary generation."""
-        job = self._create_gathering_job_record("summary_generation")
+    def run_summary_generation(
+        self,
+        job: Optional[GatheringJob] = None,
+    ) -> dict:
+        """Stage 6: rule-based summary generation."""
+        job = job or self._create_gathering_job_record("summary_generation")
         try:
             self._update_gathering_job(job, status="RUNNING")
 
@@ -299,27 +488,59 @@ class AutomationService:
     # ------------------------------------------------------------------
     # Full pipeline
     # ------------------------------------------------------------------
-    def run_full_pipeline(self) -> dict:
-        """Run all stages sequentially. A failed optional stage does not
-        invalidate previously collected data (PLAN.md section 15.3)."""
-        results = {}
+    def run_full_pipeline(self, job: Optional[GatheringJob] = None) -> dict:
+        """Run every stage sequentially and report honest per-stage results."""
+        job = job or self._create_gathering_job_record("full_pipeline")
+        self._update_gathering_job(job, status="RUNNING")
 
+        results = {}
         results["gathering"] = self.run_gathering()
         results["keyword_discovery"] = self.run_keyword_discovery()
-        results["keyword_expansion"] = self.run_keyword_expansion()
         results["relationship_analysis"] = self.run_relationship_analysis()
         results["trend_analysis"] = self.run_trend_analysis()
         results["summary_generation"] = self.run_summary_generation()
 
-        failed = [k for k, v in results.items() if v["status"] == "FAILED"]
-        overall = "PARTIAL" if failed else "COMPLETED"
+        failed = [name for name, value in results.items() if value.get("status") == "FAILED"]
+        fatal_failed = [name for name in failed if name in FATAL_PIPELINE_STAGES]
 
+        if fatal_failed:
+            overall = "FAILED"
+        elif failed:
+            overall = "PARTIAL"
+        else:
+            overall = "COMPLETED"
+
+        error_message = (
+            f"Tahap gagal: {', '.join(failed)}" if failed else None
+        )
+        self._update_gathering_job(
+            job, status=overall, error_message=error_message
+        )
         return {
+            "job_id": job.id,
             "status": overall,
             "stages": results,
             "failed_stages": failed,
             "message": f"Full pipeline {overall.lower()}.",
         }
+
+    def run_job(self, job: GatheringJob) -> dict:
+        """Dispatch a persisted job record to the matching stage."""
+        runners = {
+            "gathering": self.run_gathering,
+            "keyword_discovery": self.run_keyword_discovery,
+            "keyword_expansion": self.run_keyword_expansion,
+            "relationship_analysis": self.run_relationship_analysis,
+            "trend_analysis": self.run_trend_analysis,
+            "summary_generation": self.run_summary_generation,
+            "full_pipeline": self.run_full_pipeline,
+        }
+        runner = runners.get(job.job_type)
+        if runner is None:
+            message = f"Unknown job type: {job.job_type}"
+            self._update_gathering_job(job, status="FAILED", error_message=message)
+            return {"job_id": job.id, "status": "FAILED", "error": message}
+        return runner(job=job)
 
     # ------------------------------------------------------------------
     # History
@@ -352,6 +573,9 @@ __all__ = [
     "AutomationService",
     "JOB_GATHERING",
     "JOB_KEYWORD_DISCOVERY",
+    "JOB_KEYWORD_EXPANSION",
+    "JOB_RELATIONSHIP_ANALYSIS",
+    "JOB_TREND_ANALYSIS",
     "JOB_TREND_SNAPSHOT",
     "JOB_SUMMARY_GENERATION",
     "DEFAULT_GATHERING_INTERVAL_MINUTES",

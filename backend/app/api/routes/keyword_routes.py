@@ -4,6 +4,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_db_session
+from app.services.gathering.threads_client import (
+    ThreadsAuthRequiredError,
+    build_threads_client,
+)
 from app.services.keywords.keyword_service import KeywordDiscoveryService, DEFAULT_TOP_N
 from app.services.keywords.search_expansion_service import (
     SearchExpansionService,
@@ -31,13 +35,14 @@ def discover_keywords(
     db: Session = Depends(get_db_session),
 ):
     """Discover top keywords from all gathered posts and replies."""
-    # Gather all post and reply content
+    # Gather all post and reply content. Prefer the original text and fall
+    # back to cleaned_content so the same document is not counted twice.
     posts = db.query(Post).all()
     texts = []
     for post in posts:
         if post.content:
             texts.append(post.content)
-        if post.cleaned_content:
+        elif post.cleaned_content:
             texts.append(post.cleaned_content)
 
     # Also include replies
@@ -46,7 +51,7 @@ def discover_keywords(
     for reply in replies:
         if reply.content:
             texts.append(reply.content)
-        if reply.cleaned_content:
+        elif reply.cleaned_content:
             texts.append(reply.cleaned_content)
 
     service = KeywordDiscoveryService(db)
@@ -141,17 +146,24 @@ async def search_keyword(
             detail="Keyword not found",
         )
 
+    try:
+        client = build_threads_client(db)
+    except ThreadsAuthRequiredError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        )
+
     service = SearchExpansionService(db)
     try:
-        # Run search without a ThreadsClient — will return PARTIAL status
-        # (import-based workflow only until Phase 3 client is wired)
         result = await service.search_keyword(
             keyword_id=keyword_id,
             max_posts=max_posts,
-            client=None,
+            client=client,
         )
         return result
     finally:
+        await client.close()
         service.close()
 
 
@@ -167,16 +179,25 @@ async def search_all_keywords(
     Respects request budget and throttling between requests.
     A failed keyword does NOT stop other keywords from being searched.
     """
+    try:
+        client = build_threads_client(db)
+    except ThreadsAuthRequiredError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        )
+
     service = SearchExpansionService(db)
     try:
         result = await service.search_all_keywords(
             request_budget=request_budget,
             max_posts_per_keyword=max_posts_per_keyword,
             throttle_delay=throttle_delay,
-            client=None,
+            client=client,
         )
         return result
     finally:
+        await client.close()
         service.close()
 
 
@@ -198,6 +219,7 @@ def list_search_jobs(
                 "started_at": j.started_at.isoformat() if j.started_at else None,
                 "completed_at": j.completed_at.isoformat() if j.completed_at else None,
                 "total_results": j.total_results,
+                "attempts": j.attempts,
                 "error_message": j.error_message,
             }
             for j in jobs
@@ -227,6 +249,7 @@ def get_search_job(
             "started_at": job.started_at.isoformat() if job.started_at else None,
             "completed_at": job.completed_at.isoformat() if job.completed_at else None,
             "total_results": job.total_results,
+            "attempts": job.attempts,
             "error_message": job.error_message,
         }
     finally:
@@ -258,6 +281,7 @@ def get_keyword_search_jobs(
                 "started_at": j.started_at.isoformat() if j.started_at else None,
                 "completed_at": j.completed_at.isoformat() if j.completed_at else None,
                 "total_results": j.total_results,
+                "attempts": j.attempts,
                 "error_message": j.error_message,
             }
             for j in jobs

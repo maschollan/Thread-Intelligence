@@ -54,7 +54,7 @@ class ImportService:
         permalink = row.get("permalink") or None
         media_type = row.get("media_type") or None
         is_reply = str(row.get("is_reply", "false")).lower() in ("1", "true", "yes", "y")
-        created_at = row.get("created_at") or None
+        created_at = self._parse_datetime(row.get("created_at"))
         likes_count = row.get("likes_count") or None
         replies_count = row.get("replies_count") or None
         source_id = row.get("source_id") or default_source_id
@@ -91,6 +91,21 @@ class ImportService:
         return self.db.query(
             exists().where(Post.external_id == external_id)
         ).scalar()
+
+    @staticmethod
+    def _parse_datetime(value: Any) -> Optional[datetime]:
+        """Parse ISO timestamps so SQLite receives real datetime objects."""
+        if value is None or value == "":
+            return None
+        if isinstance(value, datetime):
+            return value
+        text = str(value).strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            return datetime.fromisoformat(text)
+        except ValueError:
+            return None
 
     def import_from_csv(
         self, file_content: bytes, encoding: str = "utf-8"

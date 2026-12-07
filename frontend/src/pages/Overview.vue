@@ -109,7 +109,8 @@ const refreshStats = async () => {
       getHealth(),
       getOverviewStats(),
     ]);
-    apiStatus.value = healthRes.status === "healthy" ? "online" : "degraded";
+    apiStatus.value =
+      healthRes.data?.status === "healthy" ? "online" : "degraded";
     apiError.value = null;
     if (statsRes.data) {
       stats.value = { ...stats.value, ...statsRes.data };

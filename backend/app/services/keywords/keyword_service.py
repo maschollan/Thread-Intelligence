@@ -4,11 +4,14 @@ Extracts up to 20 meaningful keywords from gathered posts and replies.
 No LLM is permitted.
 """
 
-import re
 import logging
-from collections import Counter, defaultdict
+import re
+import unicodedata
+from collections import Counter
 from datetime import datetime, timezone
 from typing import Optional
+
+from sqlalchemy import func
 
 try:
     import yake
@@ -16,9 +19,8 @@ try:
 except ImportError:
     YAKE_AVAILABLE = False
 from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
 
-from app.services.processing.text_cleaner import clean_for_nlp, extract_hashtags
+from app.services.processing.text_cleaner import clean_for_nlp
 from app.services.processing.stopwords import INDONESIAN_STOPWORDS
 from app.services.processing.stemmer import get_stemmer
 
@@ -32,6 +34,23 @@ logger = logging.getLogger("threads_intelligence.keywords")
 
 DEFAULT_TOP_N = 20
 MAX_KEYWORDS_PER_DOC = 50
+
+
+def _normalize_phrase(text: str) -> str:
+    """Normalize text for phrase matching while preserving word order."""
+    if not text:
+        return ""
+    normalized = unicodedata.normalize("NFKC", text).lower()
+    normalized = re.sub(r"[^\w\s]", " ", normalized, flags=re.UNICODE)
+    return re.sub(r"\s+", " ", normalized).strip()
+
+
+def _phrase_pattern(phrase: str) -> Optional[re.Pattern]:
+    """Compile a word-boundary pattern for a normalized phrase."""
+    words = [re.escape(part) for part in phrase.split() if part]
+    if not words:
+        return None
+    return re.compile(r"(?<!\w)" + r"\s+".join(words) + r"(?!\w)", re.UNICODE)
 
 
 class KeywordDiscoveryService:
@@ -61,6 +80,83 @@ class KeywordDiscoveryService:
             if cleaned_text.strip():
                 cleaned.append(cleaned_text)
         return cleaned
+
+    def _build_documents(self, texts: list[str]) -> list[dict[str, str]]:
+        """Build raw + stemmed representations for phrase matching.
+
+        The raw form keeps stopwords so YAKE phrases can be matched verbatim;
+        the clean form uses the same normalization as TF-IDF so stemmed
+        keywords can be matched reliably.
+        """
+        stemmer = get_stemmer()
+        documents: list[dict[str, str]] = []
+        for text in texts:
+            documents.append(
+                {
+                    "raw": _normalize_phrase(text),
+                    "clean": clean_for_nlp(
+                        text,
+                        remove_stopwords=True,
+                        stopwords=INDONESIAN_STOPWORDS,
+                        stemmer=stemmer,
+                    ),
+                }
+            )
+        return documents
+
+    def _keyword_patterns(self, keyword: str) -> list[tuple[re.Pattern, str]]:
+        """Return matching patterns for a keyword in both document forms."""
+        patterns: list[tuple[re.Pattern, str]] = []
+        seen: set[str] = set()
+
+        raw_form = _normalize_phrase(keyword)
+        raw_pattern = _phrase_pattern(raw_form)
+        if raw_pattern is not None:
+            patterns.append((raw_pattern, "raw"))
+            seen.add(raw_form)
+
+        clean_form = clean_for_nlp(
+            keyword,
+            remove_stopwords=True,
+            stopwords=INDONESIAN_STOPWORDS,
+            stemmer=get_stemmer(),
+        ).strip()
+        if clean_form and clean_form not in seen:
+            clean_pattern = _phrase_pattern(clean_form)
+            if clean_pattern is not None:
+                patterns.append((clean_pattern, "clean"))
+
+        return patterns
+
+    @staticmethod
+    def _count_with_patterns(
+        patterns: list[tuple[re.Pattern, str]],
+        document: dict[str, str],
+    ) -> int:
+        """Count occurrences in a document, taking the best representation."""
+        count = 0
+        for pattern, field in patterns:
+            count = max(count, len(pattern.findall(document.get(field, ""))))
+        return count
+
+    def _count_in_documents(
+        self,
+        keyword: str,
+        documents: list[dict[str, str]],
+    ) -> tuple[int, int]:
+        """Return (total occurrences, documents containing the keyword)."""
+        patterns = self._keyword_patterns(keyword)
+        if not patterns:
+            return 0, 0
+
+        total = 0
+        document_count = 0
+        for document in documents:
+            count = self._count_with_patterns(patterns, document)
+            if count:
+                total += count
+                document_count += 1
+        return total, document_count
 
     # ------------------------------------------------------------------
     # TF-IDF extraction
@@ -255,55 +351,43 @@ class KeywordDiscoveryService:
                 "message": "No meaningful keywords found",
             }
 
-        # Sort by relevance score descending
-        sorted_keywords = sorted(combined.items(), key=lambda x: x[1], reverse=True)
-        top_keywords = sorted_keywords[:top_n]
+        documents = self._build_documents(texts)
+
+        # Rank candidates first, then measure real occurrence counts. Taking a
+        # wider candidate window lets us discard terms that do not actually
+        # appear after normalization without losing the requested top_n.
+        candidates = sorted(
+            combined.items(), key=lambda item: item[1], reverse=True
+        )[: max(top_n * 3, top_n)]
 
         now = datetime.now(timezone.utc)
-
-        # Calculate document frequency for each keyword
-        cleaned_texts = self._preprocess_texts(texts)
-        keyword_doc_counts: dict[str, int] = defaultdict(int)
-        for text in cleaned_texts:
-            words_in_doc = set(text.split())
-            for kw in top_keywords:
-                kw_word = kw[0]
-                if kw_word in words_in_doc:
-                    keyword_doc_counts[kw_word] += 1
-
-        # Also extract hashtags as keywords
-        hashtag_keywords: dict[str, int] = Counter()
-        for text in texts:
-            for tag in extract_hashtags(text):
-                hashtag_keywords[tag.lower()] += 1
-
-        # Build results
-        results = []
         now_iso = now.isoformat()
 
-        for keyword, relevance_score in top_keywords:
-            normalized = keyword.lower().strip()
-            frequency = int(tf_scores.get(keyword, 0) * len(cleaned_texts)) + hashtag_keywords.get(keyword, 0)
-            unique_posts = keyword_doc_counts.get(keyword, 0)
-
-            # Include hashtags that may not be in top_keywords
-            if hashtag_keywords.get(keyword, 0) > 0 and keyword not in dict(top_keywords):
+        results = []
+        for keyword, relevance_score in candidates:
+            frequency, document_count = self._count_in_documents(keyword, documents)
+            if frequency <= 0:
                 continue
 
-            results.append({
-                "keyword": keyword,
-                "normalized_keyword": normalized,
-                "frequency": max(frequency, 1),
-                "unique_post_count": unique_posts,
-                "relevance_score": relevance_score,
-                "first_detected": now_iso,
-                "last_detected": now_iso,
-                "search_status": "NOT_STARTED",
-                "historical_frequency": max(frequency, 1),
-            })
+            normalized = _normalize_phrase(keyword) or keyword.lower().strip()
+            results.append(
+                {
+                    "keyword": keyword,
+                    "normalized_keyword": normalized,
+                    "frequency": frequency,
+                    "unique_post_count": document_count,
+                    "relevance_score": relevance_score,
+                    "first_detected": now_iso,
+                    "last_detected": now_iso,
+                    "search_status": "NOT_STARTED",
+                    "historical_frequency": frequency,
+                }
+            )
+            if len(results) >= top_n:
+                break
 
         # Sort again by relevance
-        results.sort(key=lambda x: x["relevance_score"], reverse=True)
+        results.sort(key=lambda item: item["relevance_score"], reverse=True)
 
         # Persist to database
         batch_id = None
@@ -326,8 +410,12 @@ class KeywordDiscoveryService:
         batch_type: str,
         now: datetime,
     ) -> int:
-        """Save discovered keywords and their associations to the database."""
-        # Create keyword batch
+        """Save discovered keywords and their post associations.
+
+        Frequency is measured across all supplied texts (posts and replies),
+        while ``unique_post_count`` and ``PostKeyword`` associations are
+        limited to actual posts.
+        """
         batch = KeywordBatch(
             batch_type=batch_type,
             status="COMPLETED",
@@ -337,28 +425,26 @@ class KeywordDiscoveryService:
         self.db.add(batch)
         self.db.flush()
 
-        # Get all posts to associate keywords with
-        posts = self.db.query(Post).all()
-        post_texts = {p.id: (p.content or "") for p in posts}
+        posts = self.db.query(Post.id, Post.content).all()
+        post_documents = [
+            (post_id, self._build_documents([content or ""])[0])
+            for post_id, content in posts
+        ]
 
-        # Preprocess post content for matching
-        stemmer = get_stemmer()
-        post_keywords_map: dict[int, set[str]] = {}
-        for post_id, content in post_texts.items():
-            cleaned = clean_for_nlp(
-                content,
-                remove_stopwords=True,
-                stopwords=INDONESIAN_STOPWORDS,
-                stemmer=stemmer,
-            )
-            post_keywords_map[post_id] = set(cleaned.split())
+        prepared: list[tuple[Keyword, dict, list[int]]] = []
 
-        # Save keywords and associations
         for kw_result in keyword_results:
-            keyword = kw_result["keyword"]
             normalized = kw_result["normalized_keyword"]
+            patterns = self._keyword_patterns(kw_result["keyword"])
 
-            # Check if keyword already exists
+            post_matches: list[int] = []
+            for post_id, document in post_documents:
+                if self._count_with_patterns(patterns, document):
+                    post_matches.append(post_id)
+
+            # unique_post_count is about posts, not replies.
+            kw_result["unique_post_count"] = len(post_matches)
+
             existing = (
                 self.db.query(Keyword)
                 .filter_by(normalized_keyword=normalized)
@@ -366,32 +452,54 @@ class KeywordDiscoveryService:
             )
             if existing:
                 kw_obj = existing
+                previous_frequency = existing.frequency or 0
+                kw_obj.historical_frequency = previous_frequency
+                kw_obj.frequency = kw_result["frequency"]
+                kw_obj.relevance_score = kw_result["relevance_score"]
+                # Preserve the search lifecycle; only new keywords start fresh.
             else:
                 kw_obj = Keyword(
-                    keyword=keyword,
+                    keyword=kw_result["keyword"],
                     normalized_keyword=normalized,
+                    frequency=kw_result["frequency"],
+                    historical_frequency=kw_result["frequency"],
+                    relevance_score=kw_result["relevance_score"],
+                    search_status="NOT_STARTED",
                     created_at=now,
                 )
                 self.db.add(kw_obj)
                 self.db.flush()
 
-            # Associate with posts that contain this keyword
-            for post_id, words in post_keywords_map.items():
-                if normalized in words or keyword in words:
-                    # Avoid duplicate association
-                    existing_assoc = (
-                        self.db.query(PostKeyword)
-                        .filter_by(post_id=post_id, keyword_id=kw_obj.id)
-                        .first()
+            prepared.append((kw_obj, kw_result, post_matches))
+            # The API returns these dicts directly; expose the persisted id so
+            # the UI can immediately act on a freshly discovered keyword.
+            kw_result["id"] = kw_obj.id
+            kw_result["created_at"] = (
+                kw_obj.created_at.isoformat() if kw_obj.created_at else None
+            )
+
+        keyword_ids = [kw_obj.id for kw_obj, _, _ in prepared]
+        existing_associations: set[tuple[int, int]] = set()
+        if keyword_ids:
+            rows = (
+                self.db.query(PostKeyword.post_id, PostKeyword.keyword_id)
+                .filter(PostKeyword.keyword_id.in_(keyword_ids))
+                .all()
+            )
+            existing_associations = {(row[0], row[1]) for row in rows}
+
+        for kw_obj, kw_result, post_matches in prepared:
+            for post_id in post_matches:
+                if (post_id, kw_obj.id) in existing_associations:
+                    continue
+                self.db.add(
+                    PostKeyword(
+                        post_id=post_id,
+                        keyword_id=kw_obj.id,
+                        relevance_score=kw_result["relevance_score"],
+                        batch_id=batch.id,
                     )
-                    if not existing_assoc:
-                        assoc = PostKeyword(
-                            post_id=post_id,
-                            keyword_id=kw_obj.id,
-                            relevance_score=kw_result["relevance_score"],
-                            batch_id=batch.id,
-                        )
-                        self.db.add(assoc)
+                )
 
         self.db.commit()
         return batch.id
@@ -404,10 +512,16 @@ class KeywordDiscoveryService:
         limit: int = DEFAULT_TOP_N,
         offset: int = 0,
     ) -> list[dict]:
-        """Retrieve stored keywords from the database."""
+        """Retrieve stored keywords with aggregate post counts (no N+1)."""
+        post_counts = dict(
+            self.db.query(PostKeyword.keyword_id, func.count(PostKeyword.id))
+            .group_by(PostKeyword.keyword_id)
+            .all()
+        )
+
         keywords = (
             self.db.query(Keyword)
-            .order_by(Keyword.created_at.desc())
+            .order_by(Keyword.relevance_score.desc(), Keyword.id.desc())
             .offset(offset)
             .limit(limit)
             .all()
@@ -415,20 +529,22 @@ class KeywordDiscoveryService:
 
         results = []
         for kw in keywords:
-            # Count associated posts
-            post_count = (
-                self.db.query(PostKeyword)
-                .filter_by(keyword_id=kw.id)
-                .count()
+            created_at = kw.created_at.isoformat() if kw.created_at else None
+            results.append(
+                {
+                    "id": kw.id,
+                    "keyword": kw.keyword,
+                    "normalized_keyword": kw.normalized_keyword,
+                    "frequency": kw.frequency or 0,
+                    "unique_post_count": post_counts.get(kw.id, 0),
+                    "relevance_score": kw.relevance_score or 0.0,
+                    "search_status": kw.search_status or "NOT_STARTED",
+                    "historical_frequency": kw.historical_frequency or 0,
+                    "first_detected": created_at,
+                    "last_detected": created_at,
+                    "created_at": created_at,
+                }
             )
-            results.append({
-                "id": kw.id,
-                "keyword": kw.keyword,
-                "normalized_keyword": kw.normalized_keyword,
-                "frequency": getattr(kw, "frequency", post_count),
-                "unique_post_count": post_count,
-                "created_at": kw.created_at.isoformat() if kw.created_at else None,
-            })
 
         return results
 

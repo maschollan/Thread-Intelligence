@@ -17,7 +17,7 @@ from typing import Any, Dict, Optional
 import httpx
 from fastapi import status
 
-from app.services.oauth_service import OAuthService
+from app.services.oauth_service import LOCAL_USER_ID, OAuthService
 
 logger = logging.getLogger("threads_intelligence.threads_client")
 
@@ -49,6 +49,22 @@ class ThreadsApiError(Exception):
         self.error_subcode = error_subcode
         self.is_permanent = is_permanent
         self.retry_after = retry_after
+
+
+class ThreadsAuthRequiredError(RuntimeError):
+    """Raised when an operation needs a valid Threads OAuth token."""
+
+
+def build_threads_client(db) -> "ThreadsClient":
+    """Create a client for the locally connected Threads account.
+
+    Raises:
+        ThreadsAuthRequiredError: when no valid token is stored.
+    """
+    oauth = OAuthService(db)
+    if not oauth.is_token_valid(LOCAL_USER_ID):
+        raise ThreadsAuthRequiredError("Hubungkan akun Threads terlebih dahulu.")
+    return ThreadsClient(oauth, LOCAL_USER_ID)
 
 
 class ThreadsClient:

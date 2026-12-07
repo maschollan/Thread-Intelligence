@@ -1,109 +1,75 @@
-"""Automation routes (Phase 10).
+"""Automation routes.
 
 Endpoints:
-- POST /automation/toggle — enable/disable automation
-- GET /automation/status — automation settings
-- PUT /automation/settings — update automation settings (interval)
-- POST /automation/trigger/{job_id} — manually trigger a scheduled job
-- POST /automation/full-pipeline — run full pipeline manually
+- POST /automation/toggle — enable/disable automation permanently
+- GET /automation/status — automation settings and scheduler jobs
+- PUT /automation/settings — update automation interval
+- POST /automation/trigger/{job_id} — queue a scheduled job in the background
+- POST /automation/full-pipeline — queue the full pipeline in the background
+- GET /automation/jobs/{job_id} — poll a queued/running job
 """
 
-from datetime import datetime, timezone
-
-from fastapi import APIRouter, Depends, HTTPException, status, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_db_session
+from app.models.gathering_job import GatheringJob
 from app.scheduler import scheduler_service
 from app.scheduler.automation_service import AutomationService
-from app.scheduler.jobs import (
-    job_gathering,
-    job_keyword_discovery,
-    job_keyword_expansion,
-    job_relationship_analysis,
-    job_trend_analysis_24h,
-    job_summary_generation,
-)
-from app.models.setting import Setting
+from app.scheduler.jobs import run_job_by_id
 
 router = APIRouter(prefix="/automation", tags=["Automation"])
 
-
-_JOB_MAP = {
-    "gathering": job_gathering,
-    "keyword_discovery": job_keyword_discovery,
-    "keyword_expansion": job_keyword_expansion,
-    "relationship_analysis": job_relationship_analysis,
-    "trend_analysis": job_trend_analysis_24h,
-    "summary_generation": job_summary_generation,
+# API aliases accept both the short name and the scheduler job id.
+JOB_TYPE_ALIASES = {
+    "gathering": "gathering",
+    "gathering_job": "gathering",
+    "keyword_discovery": "keyword_discovery",
+    "keyword_discovery_job": "keyword_discovery",
+    "keyword_expansion": "keyword_expansion",
+    "keyword_expansion_job": "keyword_expansion",
+    "relationship_analysis": "relationship_analysis",
+    "relationship_analysis_job": "relationship_analysis",
+    "trend_analysis": "trend_analysis",
+    "trend_analysis_job": "trend_analysis",
+    "summary_generation": "summary_generation",
+    "summary_generation_job": "summary_generation",
+    "full_pipeline": "full_pipeline",
+    "full-pipeline": "full_pipeline",
 }
 
 
+def _serialize_job(job: GatheringJob) -> dict:
+    return {
+        "id": job.id,
+        "job_type": job.job_type,
+        "status": job.status,
+        "started_at": job.started_at.isoformat() if job.started_at else None,
+        "completed_at": job.completed_at.isoformat() if job.completed_at else None,
+        "total_requests": job.total_requests,
+        "total_collected": job.total_collected,
+        "total_duplicates": job.total_duplicates,
+        "error_message": job.error_message,
+    }
+
+
 @router.post("/toggle")
-def toggle_automation(enable: bool = Query(..., description="Enable or disable automation")):
-    """Enable or disable automation. When enabled, scheduled jobs are restored."""
-    db = next(get_db_session())
+def toggle_automation(
+    enable: bool = Query(..., description="Enable or disable automation"),
+    db: Session = Depends(get_db_session),
+):
+    """Enable or disable automation.
+
+    Disabling removes the persisted jobs so they cannot resume after restart.
+    """
+    service = AutomationService(db)
     try:
-        row = db.query(Setting).filter(Setting.setting_key == "automation_enabled").first()
-        if row:
-            row.setting_value = "true" if enable else "false"
-            row.updated_at = datetime.now(tz=timezone.utc)
+        if enable:
+            service.enable_automation()
         else:
-            row = Setting(
-                setting_key="automation_enabled",
-                setting_value="true" if enable else "false",
-            )
-            db.add(row)
-        db.commit()
+            service.disable_automation()
     finally:
-        db.close()
-
-    if enable:
-        # Restore scheduled jobs
-        db2 = next(get_db_session())
-        try:
-            interval_row = (
-                db2.query(Setting).filter(
-                    Setting.setting_key == "gathering_interval_minutes"
-                ).first()
-            )
-            interval_minutes = int(interval_row.setting_value) if interval_row else 60
-
-            if not scheduler_service.started:
-                scheduler_service.start()
-
-            scheduler_service.add_interval_job(
-                job_gathering, id="gathering_job", minutes=interval_minutes
-            )
-            scheduler_service.add_interval_job(
-                job_keyword_discovery, id="keyword_discovery_job", minutes=6 * 60
-            )
-            scheduler_service.add_interval_job(
-                job_keyword_expansion,
-                id="keyword_expansion_job",
-                minutes=interval_minutes,
-            )
-            scheduler_service.add_interval_job(
-                job_relationship_analysis,
-                id="relationship_analysis_job",
-                minutes=interval_minutes,
-            )
-            scheduler_service.add_interval_job(
-                job_trend_analysis_24h,
-                id="trend_analysis_job",
-                minutes=interval_minutes,
-            )
-            scheduler_service.add_interval_job(
-                job_summary_generation,
-                id="summary_generation_job",
-                minutes=interval_minutes,
-            )
-        finally:
-            db2.close()
-    else:
-        # Pause all jobs
-        for job_id in _JOB_MAP.keys():
-            scheduler_service.pause_job(job_id)
+        service.close()
 
     return {
         "automation_enabled": enable,
@@ -112,32 +78,22 @@ def toggle_automation(enable: bool = Query(..., description="Enable or disable a
 
 
 @router.get("/status")
-def automation_status():
+def automation_status(db: Session = Depends(get_db_session)):
     """Return automation settings and scheduler status."""
-    db = next(get_db_session())
+    service = AutomationService(db)
     try:
-        enabled_row = (
-            db.query(Setting).filter(Setting.setting_key == "automation_enabled").first()
-        )
-        interval_row = (
-            db.query(Setting).filter(
-                Setting.setting_key == "gathering_interval_minutes"
-            ).first()
-        )
+        enabled = service.is_automation_enabled()
+        interval = service.get_gathering_interval_minutes()
     finally:
-        db.close()
+        service.close()
 
-    enabled = enabled_row.setting_value.lower() == "true" if enabled_row else False
-    interval = int(interval_row.setting_value) if interval_row else 60
-
-    jobs = scheduler_service.get_jobs()
     job_list = []
-    for j in jobs:
+    for job in scheduler_service.get_jobs():
         job_list.append(
             {
-                "id": j.id,
-                "next_run_time": j.next_run_time.isoformat() if j.next_run_time else None,
-                "trigger": str(j.trigger),
+                "id": job.id,
+                "next_run_time": job.next_run_time.isoformat() if job.next_run_time else None,
+                "trigger": str(job.trigger),
             }
         )
 
@@ -154,42 +110,16 @@ def automation_settings(
     gathering_interval_minutes: int = Query(
         ..., ge=5, description="Gathering interval in minutes (min 5)"
     ),
+    db: Session = Depends(get_db_session),
 ):
-    """Update automation settings."""
-    if gathering_interval_minutes < 5:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Minimum interval is 5 minutes.",
-        )
-
-    db = next(get_db_session())
+    """Update automation settings and re-register jobs when enabled."""
+    service = AutomationService(db)
     try:
-        row = (
-            db.query(Setting).filter(
-                Setting.setting_key == "gathering_interval_minutes"
-            ).first()
-        )
-        if row:
-            row.setting_value = str(gathering_interval_minutes)
-            row.updated_at = datetime.now(tz=timezone.utc)
-        else:
-            row = Setting(
-                setting_key="gathering_interval_minutes",
-                setting_value=str(gathering_interval_minutes),
-            )
-            db.add(row)
-        db.commit()
+        service.set_gathering_interval_minutes(gathering_interval_minutes)
+        if service.is_automation_enabled():
+            service.enable_automation()
     finally:
-        db.close()
-
-    # If scheduler is running, update the gathering job interval
-    if scheduler_service.started:
-        try:
-            job = scheduler_service.get_job("gathering_job")
-            if job:
-                job.modify(trigger__minutes=gathering_interval_minutes)
-        except Exception:
-            pass  # Job may not exist yet; settings are still saved
+        service.close()
 
     return {
         "gathering_interval_minutes": gathering_interval_minutes,
@@ -197,31 +127,82 @@ def automation_settings(
     }
 
 
-@router.post("/trigger/{job_id}")
-def trigger_job(job_id: str):
-    """Manually trigger a scheduled job to run now."""
-    if job_id not in _JOB_MAP:
+@router.post("/trigger/{job_id}", status_code=status.HTTP_202_ACCEPTED)
+def trigger_job(
+    job_id: str,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db_session),
+):
+    """Queue a single job and return its job record immediately."""
+    job_type = JOB_TYPE_ALIASES.get(job_id)
+    if job_type is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Job {job_id} not found.",
         )
+
+    service = AutomationService(db)
     try:
-        result = _JOB_MAP[job_id]()
-        return {"job_id": job_id, "status": "triggered", "result": result}
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=str(exc),
-        )
+        job = service.create_job_record(job_type)
+        record_id = job.id
+    finally:
+        service.close()
+
+    background_tasks.add_task(run_job_by_id, record_id)
+    return {
+        "job_id": record_id,
+        "job_type": job_type,
+        "status": "PENDING",
+        "message": f"Job {job_type} dijadwalkan.",
+    }
 
 
 @router.post("/full-pipeline", status_code=status.HTTP_202_ACCEPTED)
-def run_full_pipeline(db: Session = Depends(get_db_session)):
-    """Run the full pipeline manually (all stages)."""
+def run_full_pipeline(
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db_session),
+):
+    """Queue the full pipeline and return its job record immediately."""
     service = AutomationService(db)
     try:
-        result = service.run_full_pipeline()
-        return result
+        job = service.create_job_record("full_pipeline")
+        record_id = job.id
+    finally:
+        service.close()
+
+    background_tasks.add_task(run_job_by_id, record_id)
+    return {
+        "job_id": record_id,
+        "status": "PENDING",
+        "message": "Full pipeline dijadwalkan.",
+    }
+
+
+@router.get("/jobs")
+def list_jobs(
+    limit: int = Query(20, ge=1, le=200),
+    db: Session = Depends(get_db_session),
+):
+    """List recent pipeline jobs for polling/audit."""
+    service = AutomationService(db)
+    try:
+        return service.get_gathering_history(limit=limit)
+    finally:
+        service.close()
+
+
+@router.get("/jobs/{job_id}")
+def get_job(job_id: int, db: Session = Depends(get_db_session)):
+    """Return a single pipeline job so the frontend can poll its status."""
+    service = AutomationService(db)
+    try:
+        job = service.get_job(job_id)
+        if not job:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Job {job_id} not found.",
+            )
+        return _serialize_job(job)
     finally:
         service.close()
 

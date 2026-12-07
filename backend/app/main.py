@@ -103,9 +103,9 @@ def create_application() -> FastAPI:
     def on_startup():
         verify_database_schema()
 
-        # Initialize and start APScheduler (Phase 10).
-        # Scheduler configuration persists across restarts via SQLAlchemyJobStore.
-        scheduler_service.start()
+        # Initialize APScheduler paused so stale persisted jobs cannot fire
+        # before the settings below decide whether automation is enabled.
+        scheduler_service.start(paused=True)
         scheduler_service.recover_unfinished_jobs()
 
         # Token refresh is independent of automation: the OAuth credential must
@@ -123,22 +123,18 @@ def create_application() -> FastAPI:
                 minute=0,
             )
 
-        # Restore enabled jobs from settings.
-        if scheduler_service.started and scheduler_service.scheduler:
-            from app.scheduler.jobs import (
-                job_gathering,
-                job_keyword_discovery,
-                job_keyword_expansion,
-                job_relationship_analysis,
-                job_trend_analysis_24h,
-                job_summary_generation,
-            )
+        # Restore enabled jobs from settings. When automation is disabled,
+        # remove persisted jobs so APScheduler cannot resume them after restart.
+        if scheduler_service.started:
             from app.api.dependencies import get_db_session
+            from app.models.setting import Setting
+            from app.scheduler.registry import (
+                register_automation_jobs,
+                remove_automation_jobs,
+            )
 
             db = next(get_db_session())
             try:
-                from app.models.setting import Setting
-
                 interval = db.query(Setting).filter(
                     Setting.setting_key == "gathering_interval_minutes"
                 ).first()
@@ -154,41 +150,16 @@ def create_application() -> FastAPI:
                 )
 
                 if enabled:
-                    scheduler_service.add_interval_job(
-                        job_gathering,
-                        id="gathering_job",
-                        minutes=interval_minutes,
-                    )
-                    scheduler_service.add_interval_job(
-                        job_keyword_discovery,
-                        id="keyword_discovery_job",
-                        minutes=6 * 60,  # 6 hours
-                    )
-                    scheduler_service.add_interval_job(
-                        job_keyword_expansion,
-                        id="keyword_expansion_job",
-                        minutes=interval_minutes,
-                    )
-                    scheduler_service.add_interval_job(
-                        job_relationship_analysis,
-                        id="relationship_analysis_job",
-                        minutes=interval_minutes,
-                    )
-                    scheduler_service.add_interval_job(
-                        job_trend_analysis_24h,
-                        id="trend_analysis_job",
-                        minutes=interval_minutes,
-                    )
-                    scheduler_service.add_interval_job(
-                        job_summary_generation,
-                        id="summary_generation_job",
-                        minutes=interval_minutes,
-                    )
+                    register_automation_jobs(interval_minutes)
                     logger.info("Automation enabled: scheduled jobs restored.")
                 else:
-                    logger.info("Automation disabled: no scheduled jobs restored.")
+                    remove_automation_jobs()
+                    logger.info("Automation disabled: persisted jobs removed.")
             finally:
                 db.close()
+
+        # Start processing triggers only after the job store is consistent.
+        scheduler_service.resume()
 
     @application.on_event("shutdown")
     def on_shutdown():
